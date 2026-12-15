@@ -69,15 +69,66 @@ services:
         condition: service_healthy
 
   # ---------------------------------------------------------------------------
-  # Inventory Microservice
+  # Traefik - Internal Load Balancer
+  # Watches the Docker socket, discovers every container labelled
+  # traefik.enable=true, and round-robins traffic across healthy replicas.
+  # ---------------------------------------------------------------------------
+  traefik:
+    image: traefik:v3.6
+    container_name: flashsale-traefik
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --api.dashboard=true
+      - --api.insecure=true          # dashboard on :8080 inside the container (dev only)
+      - --accesslog=true
+    ports:
+      - "8090:8080"                  # Traefik dashboard -> http://localhost:8090
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - flashsale-net
+
+  # ---------------------------------------------------------------------------
+  # Inventory Microservice (horizontally scaled behind Traefik)
+  # No container_name and no host port: both would stop us running replicas.
+  # Scale at runtime with: docker compose up -d --scale inventory-service=5
   # ---------------------------------------------------------------------------
   inventory-service:
+    image: flashsale/inventory-service:dev
     build:
       context: ..
       dockerfile: services/inventory-service/Dockerfile
-    container_name: inventory-service
-    ports:
-      - "8081:8081"
+    deploy:
+      replicas: 3
+    # Self-healing: Docker restarts a replica that crashes or is killed.
+    # (A manual `docker stop` is respected.) Kubernetes does this for you.
+    restart: unless-stopped
+    expose:
+      - "8081"
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.inventory.rule=PathPrefix(`/api/v1/tickets`)
+      - traefik.http.routers.inventory.entrypoints=web
+      # Retry on a different replica if one fails to answer (crash, restart).
+      # Safe for POST /reserve because it is idempotent per user: the Redis
+      # Lua script allows one active reservation per user (409 on repeat).
+      - traefik.http.middlewares.inventory-retry.retry.attempts=3
+      - traefik.http.middlewares.inventory-retry.retry.initialinterval=50ms
+      - traefik.http.routers.inventory.middlewares=inventory-retry
+      - traefik.http.services.inventory.loadbalancer.server.port=8081
+      # Power of two choices: pick 2 replicas at random, send to the one
+      # with fewer in-flight requests. Override to compare with round-robin:
+      #   INVENTORY_LB_STRATEGY=wrr docker compose up -d
+      - traefik.http.services.inventory.loadbalancer.strategy=${INVENTORY_LB_STRATEGY:-p2c}
+      - traefik.http.services.inventory.loadbalancer.healthcheck.path=/healthz
+      - traefik.http.services.inventory.loadbalancer.healthcheck.interval=5s
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8081/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
     networks:
       - flashsale-net
     environment:
@@ -85,11 +136,28 @@ services:
       REDIS_ADDR: "redis:6379"
       KAFKA_BROKERS: "kafka:9092"
       KAFKA_TOPIC: "ticket.reserved"
+      CHAOS_ENABLED: "true"          # dev only: enables POST /debug/crash
     depends_on:
       redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Slow Inventory Replica (demo only, off by default)
+  # Same image and same Traefik labels, so Traefik adds it to the SAME
+  # "inventory" service as the replicas above, but every request takes
+  # ARTIFICIAL_DELAY_MS longer. Start it with:
+  #   docker compose --profile lb-demo up -d
+  # ---------------------------------------------------------------------------
+  inventory-slow:
+    extends:
+      service: inventory-service
+    profiles: ["lb-demo"]
+    deploy:
+      replicas: 1
+    environment:
+      ARTIFICIAL_DELAY_MS: "200"
 
   # ---------------------------------------------------------------------------
   # API Gateway
@@ -99,13 +167,16 @@ services:
       context: ..
       dockerfile: services/api-gateway/Dockerfile
     container_name: api-gateway
+    restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "${GATEWAY_HOST_PORT:-8080}:8080"   # override if 8080 is taken: GATEWAY_HOST_PORT=8088
     networks:
       - flashsale-net
     environment:
       PORT: "8080"
       JWT_SECRET: "super-secret-flash-sale-key"
-      INVENTORY_SERVICE_URL: "http://inventory-service:8081"
+      # Gateway talks to the load balancer, never to a single replica
+      INVENTORY_SERVICE_URL: "http://traefik:80"
     depends_on:
+      - traefik
       - inventory-service

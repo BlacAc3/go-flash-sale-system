@@ -27,7 +27,9 @@ When evaluating **Go**, **Node.js**, and **Python** for a distributed flash-sale
 flowchart TD
     Client(["Millions of Concurrent Users"]) -->|HTTP / REST| Gateway["API Gateway (Go / Chi or Fiber)<br/>• JWT Authentication<br/>• Redis Rate Limiter (Token Bucket)"]
     
-    Gateway -->|gRPC or HTTP| Inventory["Inventory Service (Go)<br/>• Redis Distributed Lock (Lua/Redlock)<br/>• Atomic Stock Decrement"]
+    Gateway -->|HTTP| LB["Traefik (Internal Load Balancer)<br/>• Docker service discovery<br/>• P2C strategy + health checks"]
+
+    LB -->|HTTP, per-request balancing| Inventory["Inventory Service (Go) × N replicas<br/>• Redis Distributed Lock (Lua/Redlock)<br/>• Atomic Stock Decrement"]
     
     Inventory -->|Cache / Lock| Redis[("Redis Cluster / Standalone<br/>• Key: ticket:event_1:stock<br/>• Lock: lock:ticket_123")]
     Inventory -->|Produces Event| Kafka{"Apache Kafka<br/>Message Broker"}
@@ -68,7 +70,10 @@ flowchart TD
 [API Gateway] ──(Rate Limit Exceeded? 429)──► Return Error
         │ (Passed)
         ▼
-[Inventory Service]
+[Traefik] ──(P2C: pick 2 healthy replicas, send to the less busy one)
+        │
+        ▼
+[Inventory Service (replica 1..N)]
         │
    [Redis Lua Script] ──(Stock == 0?)──► Return "Sold Out" (HTTP 410)
         │ (Stock > 0)
@@ -224,6 +229,56 @@ flash-sale-system/
 
 ---
 
+### Phase 3.5: Horizontal Scaling & Load Balancing with Traefik ✅
+**Objective**: Run several identical Inventory replicas and spread traffic across them, without the gateway knowing how many exist.
+
+```
+Before:  client → api-gateway → inventory-service (1 container)
+After:   client → api-gateway → Traefik → inventory-service #1 | #2 | #3
+```
+
+1. **Traefik as an internal load balancer** (`traefik:v3.6` in `build/docker-compose.yml`):
+   - `--providers.docker=true` + read-only `/var/run/docker.sock` mount: Traefik discovers containers from the Docker API (service discovery).
+   - `--providers.docker.exposedbydefault=false`: only containers labelled `traefik.enable=true` are routed.
+   - `--entrypoints.web.address=:80`: listens on port 80 *inside* `flashsale-net` only (not published to the host).
+   - Dashboard at http://localhost:8090 (dev only, no auth).
+2. **Inventory made scalable**:
+   - Removed `container_name` (names must be unique, so it blocked replicas) and the `8081:8081` host port (replicas would clash, and it let clients bypass the gateway's JWT check by spoofing `X-User-ID`).
+   - `deploy.replicas: 3`; change at runtime with `--scale inventory-service=N`.
+   - Routing is declared as labels on the container (`traefik.<protocol>.<routers|services|middlewares>.<name>.<option>=<value>`):
+     ```yaml
+     traefik.http.routers.inventory.rule=PathPrefix(`/api/v1/tickets`)
+     traefik.http.routers.inventory.entrypoints=web
+     traefik.http.services.inventory.loadbalancer.server.port=8081
+     traefik.http.services.inventory.loadbalancer.strategy=${INVENTORY_LB_STRATEGY:-p2c}
+     traefik.http.services.inventory.loadbalancer.healthcheck.path=/healthz
+     traefik.http.services.inventory.loadbalancer.healthcheck.interval=5s
+     ```
+3. **Load-balancing strategy: Power of Two Choices (P2C)**: for each request Traefik picks two healthy replicas at random and sends to the one with fewer in-flight requests. It steers traffic away from slow or busy replicas, unlike round-robin (`wrr`, Traefik's default), which gives every replica an equal share regardless of load. Unhealthy replicas (failing `/healthz`) are removed from rotation automatically.
+4. **Gateway re-pointed with config only**: `INVENTORY_SERVICE_URL=http://traefik:80`. No Go changes; `httputil.NewSingleHostReverseProxy` forwards to Traefik, which balances each request (Docker DNS round-robin alone would stick to one replica because of HTTP keep-alive).
+5. **Observability hook**: Inventory sets an `X-Served-By: <container hostname>` response header (`servedBy` middleware in `services/inventory-service/cmd/main.go`) so you can see which replica answered.
+
+6. **Self-healing**: `restart: unless-stopped` makes Docker restart a replica that crashes. Docker treats `docker stop` *and* `docker kill` as deliberate, so to simulate a real crash use `scripts/crash-replica.sh`, which calls `POST /debug/crash` (only registered when `CHAOS_ENABLED=true`, and not routed by Traefik).
+7. **Retries**: a Traefik `retry` middleware (3 attempts) sends a failed request to another replica. Retrying `POST /reserve` is safe because it is **idempotent per user**: the Lua script allows one active reservation per user, so a duplicate gets `409`, never a second ticket.
+8. **Upstream connection reuse**: the gateway's reverse proxy uses a transport with `MaxIdleConnsPerHost=512`. Go's default of 2 makes a busy proxy open and close a TCP connection per request, which exhausts ephemeral ports (`connect: cannot assign requested address`). Note also: Go only reuses a connection if the response body was read to EOF before `Close()`.
+
+#### Measured results (`scripts/lb-test.sh`, 3 replicas)
+
+| Experiment | Result |
+| :--- | :--- |
+| 3 healthy replicas, P2C | ~33% each, ~7,000–8,500 req/s, p95 ≈ 5 ms |
+| +1 slow replica (200 ms), round-robin (`wrr`) | slow replica still gets **25%** of traffic |
+| +1 slow replica (200 ms), P2C | slow replica gets **1.5%** of traffic |
+| Crash a replica mid-load, no retries | 99.7% success, 282 × `502` |
+| Crash a replica mid-load, with retry middleware | 99.993% success, 7 × `502` (requests already inside the dying process) |
+| Load tester without connection reuse | port exhaustion after ~28k requests, 2,059 req/s |
+| Load tester with connection reuse | zero errors, 8,454 req/s |
+
+> **Why this is safe**: Inventory is stateless. All stock and reservation state lives in Redis, so any replica can serve any request.
+> **Known limitation**: the gateway's rate limiter is in-memory, so the gateway stays at 1 replica. Scaling it would multiply each client's limit by N. Move the limiter to Redis before scaling the gateway.
+
+---
+
 ### Phase 4: Kafka Event Pipeline & Topic Design (Day 6)
 **Objective**: Define immutable event schemas and topic partitions for high throughput.
 
@@ -359,7 +414,60 @@ ENTRYPOINT ["/service"]
 
 ---
 
-## 5. Next Steps: Quick-Start Checklist
+## 5. Running the Local Stack
+
+All commands run from `build/`.
+
+```bash
+cd build
+docker compose up -d --build                  # Redis, Kafka, Traefik, 3× inventory, gateway
+docker compose ps                             # replicas show as build-inventory-service-1..3
+docker compose up -d --scale inventory-service=5   # scale replicas up/down at runtime
+docker compose down                           # stop everything
+```
+
+**Host port overrides.** The gateway's host port comes from Compose variable interpolation: `"${GATEWAY_HOST_PORT:-8080}:8080"`. Compose takes the value from your shell environment, then from `build/.env`, and otherwise uses the default `8080`. If port 8080 is already in use on your machine:
+
+```bash
+GATEWAY_HOST_PORT=8088 docker compose up -d   # one-off
+echo "GATEWAY_HOST_PORT=8088" > .env          # persistent (machine-specific, don't commit)
+```
+
+| URL | What |
+| :--- | :--- |
+| `http://localhost:${GATEWAY_HOST_PORT:-8080}` | API Gateway (only public entry point) |
+| http://localhost:8090 | Traefik dashboard (routers, services, replica health) |
+| http://localhost:8082 | Kafka UI |
+| `localhost:6379` / `localhost:29092` | Redis / Kafka from the host |
+
+**Verify load balancing** (needs an HS256 JWT signed with the gateway's `JWT_SECRET` and a `user_id` claim):
+
+```bash
+for i in $(seq 1 9); do
+  curl -s -o /dev/null -D - -X POST localhost:8080/api/v1/tickets/reserve \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"event_id":"evt-1","ticket_count":1,"amount_cents":5000}' | grep -i x-served-by
+done
+curl -s localhost:8090/api/http/services/inventory@docker   # strategy + per-replica UP/DOWN
+```
+
+Different `X-Served-By` values show requests landing on different replicas.
+
+**Load-balancing experiments** (repo root):
+
+```bash
+scripts/seed-stock.sh evt-1 1000000                   # load stock into Redis
+scripts/lb-test.sh -n 600 -c 30                       # per-replica share and latency (runs tools/lbtest in the network)
+
+docker compose -f build/docker-compose.yml --profile lb-demo up -d   # add a replica with +200 ms per request
+INVENTORY_LB_STRATEGY=wrr docker compose -f build/docker-compose.yml --profile lb-demo up -d   # compare with round-robin
+
+scripts/crash-replica.sh & scripts/lb-test.sh -n 100000 -c 20   # crash a replica mid-load; watch retries + restart
+```
+
+---
+
+## 6. Next Steps: Quick-Start Checklist
 
 1. [ ] Create project root: `mkdir flash-sale-system && cd flash-sale-system`
 2. [ ] Set up the multi-container development environment with `docker-compose.yml`.

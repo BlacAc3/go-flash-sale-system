@@ -30,6 +30,17 @@ func main() {
 
 	proxy := httputil.NewSingleHostReverseProxy(target)
 
+	// Reuse upstream connections. http.DefaultTransport keeps only 2 idle
+	// connections per host, so under load the proxy would open and close a
+	// TCP connection per request, burning ephemeral ports (TIME_WAIT) and
+	// adding a handshake to every call. All traffic goes to one host (the
+	// load balancer), so allow a large idle pool for it.
+	upstream := http.DefaultTransport.(*http.Transport).Clone()
+	upstream.MaxIdleConns = 512
+	upstream.MaxIdleConnsPerHost = 512
+	upstream.IdleConnTimeout = 90 * time.Second
+	proxy.Transport = upstream
+
 	r := chi.NewRouter()
 
 	// Global HTTP Middlewares
