@@ -14,7 +14,7 @@ Where the project is and where it's going. The full original plan, including why
 | 4. Load balancing | Traefik, 3 inventory replicas, P2C, health checks, retries, self-healing, load tester | [Load balancing](load-balancing.md) |
 | 5. Scaled gateway | Rate limiter moved to Redis, 3 gateway replicas behind Traefik's public entrypoint | [Rate limiting](rate-limiting.md) |
 | 6. Metrics and dashboards | Prometheus metrics in every service (`pkg/metrics`), Traefik and Redis metrics, provisioned Grafana dashboard | [Observability](observability.md) |
-| 7. Concurrency limits | Traefik in-flight ceiling (200) + adaptive AIMD limit per inventory replica (`pkg/limiter`), goodput in lbtest | [Concurrency limiting](concurrency-limiting.md) |
+| 7. Concurrency limits | Traefik in-flight ceiling (200) + fixed limit per inventory replica (`pkg/limiter`), goodput in lbtest | [Concurrency limiting](concurrency-limiting.md) |
 
 ## Next ⏳
 
@@ -49,7 +49,7 @@ Metrics and dashboards are done ([Observability](observability.md)). Still to do
 
 ### Concurrency limiting, part 2
 - **Client backoff in lbtest**: honour `Retry-After` so rejected workers stop hammering, and measure again
-- **Smarter adaptive signal**: smooth latency over longer windows and add an absolute threshold, so a 1 ms → 2 ms change isn't treated as queueing (see [what the results teach](concurrency-limiting.md#what-the-results-teach))
+- **An adaptive limit, done properly**: a first AIMD version was tried and removed (see [why the limit is fixed](concurrency-limiting.md#why-the-limit-is-fixed)). Worth revisiting once the replicas are the bottleneck, with latency smoothed over longer windows and an absolute threshold
 - **Run the load generator on another machine**, so the measured peak is the service's, not the laptop's
 - A concurrency limit in the gateway, so overload is turned away before the proxy hop
 

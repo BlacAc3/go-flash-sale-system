@@ -71,7 +71,7 @@ Read them in this order if you're new:
 | [**Architecture**](docs/architecture.md) | Every component, the path of a request, how double-booking is prevented |
 | [**Load balancing**](docs/load-balancing.md) | How Traefik spreads traffic, Power of Two Choices, health checks, retries, self-healing |
 | [**Rate limiting**](docs/rate-limiting.md) | The token bucket, why it lives in Redis, and the code line by line |
-| [**Concurrency limiting**](docs/concurrency-limiting.md) | A 200-request ceiling in Traefik plus an adaptive (AIMD) limit per replica, Little's Law, and what the measurements showed |
+| [**Concurrency limiting**](docs/concurrency-limiting.md) | A 200-request ceiling in Traefik plus a fixed limit per replica, Little's Law, and what the measurements showed |
 | [**Observability**](docs/observability.md) | Prometheus and Grafana: requests per replica, latency, tickets left, health |
 | [**Testing**](docs/testing.md) | Unit tests, load tests, chaos tests, and the measured results |
 | [**Configuration**](docs/configuration.md) | Every environment variable, port and script |
@@ -92,7 +92,7 @@ flash-sale-system/
 ├── build/monitoring/              # Prometheus config, Grafana data source and dashboard
 ├── pkg/events/                    # event formats shared between services
 ├── pkg/metrics/                   # shared Prometheus metrics for every service
-├── pkg/limiter/                   # concurrency limiter middleware (fixed or adaptive AIMD)
+├── pkg/limiter/                   # concurrency limiter middleware (fixed limit, 503 when full)
 ├── tools/lbtest/                  # load-testing tool (Go)
 ├── scripts/                       # helpers: seed stock, make tokens, run tests, crash a replica
 ├── docs/                          # the documentation linked above
@@ -109,5 +109,5 @@ flash-sale-system/
 | Several replicas behind Traefik (load balancing, health checks, retries) | ✅ | [Load balancing](docs/load-balancing.md) |
 | Shared rate limit across gateway replicas (Redis) | ✅ | [Rate limiting](docs/rate-limiting.md) |
 | Metrics and dashboards (Prometheus + Grafana) | ✅ | [Observability](docs/observability.md) |
-| Concurrency limits: Traefik ceiling + adaptive per-replica limit | ✅ | [Concurrency limiting](docs/concurrency-limiting.md) |
+| Concurrency limits: Traefik ceiling + per-replica limit | ✅ | [Concurrency limiting](docs/concurrency-limiting.md) |
 | Kubernetes, payment service, notifications, tracing | ⏳ | [Roadmap](docs/roadmap.md) |

@@ -45,9 +45,9 @@ The Redis tests talk to a **real Redis on `localhost:6379`**. Start it with `cd 
 | `TestRefillOverTime` | same | Tokens come back at the configured rate |
 | `TestSharedAcrossReplicas` | same | 3 limiter instances × 50 goroutines still allow exactly 20 in total |
 | `TestClientIP` | same | The rightmost `X-Forwarded-For` entry is used; spoofed entries are ignored |
-| `TestNextLimit` | `pkg/limiter/limiter_test.go` | The AIMD rules: back off on queueing, grow when the limit is used, clamp to MIN/MAX, hold on an empty window |
-| `TestMiddlewareShedsOverLimit` | same | With limit 2 and 2 requests in progress, a 3rd gets `503` + `Retry-After` |
-| `TestOffModeNeverSheds`, `TestAdaptiveBacksOffUnderQueueing` | same | `off` lets everything through; a latency jump lowers the adaptive limit |
+| `TestShedsOverLimit` | `pkg/limiter/limiter_test.go` | With limit 2 and 2 requests in progress, a 3rd gets `503` + `Retry-After`; the slot frees afterwards |
+| `TestNeverExceedsLimit` | same | 200 goroutines racing for 5 slots never get more than 5 inside |
+| `TestZeroDisables` | same | `CONCURRENCY_LIMIT=0` lets everything through |
 
 ## System tests
 
@@ -98,7 +98,7 @@ scripts/seed-stock.sh evt-1 3000000
 for c in 1 5 10 25 50 100 200 400 800; do scripts/lb-test.sh -n 60000 -c $c | grep -E 'concurrent|goodput|status'; done
 ```
 
-Run it with the limits off, fixed and adaptive to compare. See [Concurrency limiting](concurrency-limiting.md#results) for the commands and the measured tables.
+Run it with the limits on and off to compare. See [Concurrency limiting](concurrency-limiting.md#results) for the commands and the measured tables.
 
 ### Rate limiting
 

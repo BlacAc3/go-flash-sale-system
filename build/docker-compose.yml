@@ -173,14 +173,11 @@ services:
       KAFKA_TOPIC: "ticket.reserved"
       METRICS_PORT: "9091"
       CHAOS_ENABLED: "true"          # dev only: enables POST /debug/crash
-      # Per-replica concurrency limiter (pkg/limiter). MAX ≈ 200/3, so three
-      # replicas at full limit still stay under the Traefik ceiling.
-      # Mode: adaptive | fixed (always MAX) | off.
-      CONCURRENCY_LIMIT_MODE: "${CONCURRENCY_LIMIT_MODE:-adaptive}"
-      CONCURRENCY_LIMIT_MIN: "${CONCURRENCY_LIMIT_MIN:-10}"
-      CONCURRENCY_LIMIT_MAX: "${CONCURRENCY_LIMIT_MAX:-67}"
-      CONCURRENCY_LIMIT_INITIAL: "${CONCURRENCY_LIMIT_INITIAL:-20}"
-      CONCURRENCY_LIMIT_TOLERANCE: "${CONCURRENCY_LIMIT_TOLERANCE:-2.0}"
+      # Per-replica concurrency limiter (pkg/limiter): at most this many
+      # reservations in progress, the rest get 503 + Retry-After. 67 ≈ 200/3,
+      # so three replicas at full limit stay under the Traefik ceiling.
+      # 0 disables it.
+      CONCURRENCY_LIMIT: "${CONCURRENCY_LIMIT:-67}"
     depends_on:
       redis:
         condition: service_healthy

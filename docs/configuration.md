@@ -50,7 +50,7 @@ Set them in your shell or in `build/.env` (not committed).
 | `GATEWAY_HOST_PORT` | `8080` | Port on your machine for the API |
 | `INVENTORY_LB_STRATEGY` | `p2c` | How Traefik picks an inventory replica: `p2c`, `wrr` (round-robin), `hrw`, `leasttime` |
 | `INVENTORY_MAX_INFLIGHT` | `200` | Traefik ceiling: most requests in flight to all inventory replicas together. Over it: `429`. See [Concurrency limiting](concurrency-limiting.md) |
-| `CONCURRENCY_LIMIT_*` | see below | Passed through to every inventory replica, so experiments don't need compose edits |
+| `CONCURRENCY_LIMIT` | `67` | Per-replica limit, passed through to every inventory replica (see below) |
 
 ## API Gateway settings
 
@@ -78,11 +78,7 @@ Replicas: `deploy.replicas: 3`.
 | `CHAOS_ENABLED` | `true` | Enables `POST /debug/crash`. **Never enable in production.** |
 | `METRICS_PORT` | `9091` | Port of the internal `/metrics` endpoint |
 | `ARTIFICIAL_DELAY_MS` | `0` (`200` on `inventory-slow`) | Adds a delay to every reservation, for load-balancing demos |
-| `CONCURRENCY_LIMIT_MODE` | `adaptive` | `adaptive` (AIMD between MIN and MAX), `fixed` (always MAX) or `off` |
-| `CONCURRENCY_LIMIT_MIN` | `10` | Lowest adaptive limit |
-| `CONCURRENCY_LIMIT_MAX` | `67` | Highest adaptive limit; the limit in `fixed` mode. 67 × 3 replicas ≈ the 200 ceiling |
-| `CONCURRENCY_LIMIT_INITIAL` | `20` | Adaptive starting limit |
-| `CONCURRENCY_LIMIT_TOLERANCE` | `2.0` | Back off when a 250 ms window's average latency exceeds this × baseline |
+| `CONCURRENCY_LIMIT` | `67` | Most reservations one replica handles at once; over it: `503` + `Retry-After`. 67 × 3 replicas ≈ the 200 ceiling. `0` disables it |
 
 Replicas: `deploy.replicas: 3`. Reservations are held for 10 minutes (set in `inventory_handler.go`).
 

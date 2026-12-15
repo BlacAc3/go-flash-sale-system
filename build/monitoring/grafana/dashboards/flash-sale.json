@@ -933,7 +933,7 @@
     {
       "type": "timeseries",
       "title": "Concurrency limit vs in-flight per replica",
-      "description": "Dashed: each replica's current concurrency limit (adaptive mode moves it between MIN and MAX). Solid: requests it is handling right now. When in-flight touches the limit, new requests are shed with 503. In-flight is sampled at each scrape, so short spikes can be missed.",
+      "description": "Dashed: each replica's concurrency limit (CONCURRENCY_LIMIT). Solid: requests it is handling right now. When in-flight touches the limit, new requests are shed with 503. In-flight is sampled at each scrape, so short spikes can be missed.",
       "id": 20,
       "datasource": {
         "type": "prometheus",

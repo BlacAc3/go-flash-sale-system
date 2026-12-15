@@ -43,31 +43,16 @@ func main() {
 	// 0 (default) disables it. Never set it in production.
 	delay := time.Duration(getEnvInt("ARTIFICIAL_DELAY_MS", 0)) * time.Millisecond
 	// Concurrency limiter: caps how many reservations this replica handles
-	// at once and rejects the rest with 503 + Retry-After. In adaptive mode
-	// the cap moves between MIN and MAX based on latency (AIMD).
+	// at once and rejects the rest with 503 + Retry-After. 0 disables it.
 	// See docs/concurrency-limiting.md.
-	mode, err := limiter.ParseMode(getEnv("CONCURRENCY_LIMIT_MODE", string(limiter.Adaptive)))
-	if err != nil {
-		slog.Error("invalid config", "error", err)
-		os.Exit(1)
-	}
-	lim := limiter.New(limiter.Config{
-		Mode:      mode,
-		Min:       getEnvInt("CONCURRENCY_LIMIT_MIN", 10),
-		Max:       getEnvInt("CONCURRENCY_LIMIT_MAX", 67),
-		Initial:   getEnvInt("CONCURRENCY_LIMIT_INITIAL", 20),
-		Tolerance: getEnvFloat("CONCURRENCY_LIMIT_TOLERANCE", 2.0),
-	})
-	defer lim.Close()
+	lim := limiter.New(getEnvInt("CONCURRENCY_LIMIT", 67))
 	lim.RegisterMetrics()
-	cfg := lim.Config()
-	slog.Info("concurrency limiter", "mode", cfg.Mode, "min", cfg.Min, "max", cfg.Max,
-		"initial", cfg.Initial, "tolerance", cfg.Tolerance)
+	slog.Info("concurrency limiter", "limit", lim.Limit(), "enabled", lim.Enabled())
 
 	// Order matters, outermost first:
 	//   metrics.Instrument: counts every request, including the 503s the
 	//     limiter sheds, so they show up in http_requests_total.
-	//   lim.Middleware: admits or sheds, and times what it admits.
+	//   lim.Middleware: admits or sheds.
 	//   withDelay: inside the limiter, so a slow replica's delay counts
 	//     against its own limit, like real slowness would.
 	mux.Handle("/api/v1/tickets/reserve", metrics.Instrument("reserve")(
@@ -131,15 +116,6 @@ func getEnvInt(key string, fallback int) int {
 	if val, ok := os.LookupEnv(key); ok {
 		if n, err := strconv.Atoi(val); err == nil {
 			return n
-		}
-	}
-	return fallback
-}
-
-func getEnvFloat(key string, fallback float64) float64 {
-	if val, ok := os.LookupEnv(key); ok {
-		if f, err := strconv.ParseFloat(val, 64); err == nil {
-			return f
 		}
 	}
 	return fallback

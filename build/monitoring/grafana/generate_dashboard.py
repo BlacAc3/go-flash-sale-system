@@ -89,7 +89,7 @@ row("Concurrency limiter", 39)
 ts("Concurrency limit vs in-flight per replica", [
     ('concurrency_limit{job="inventory-service"}', "limit {{replica}}"),
     ('sum by (replica) (http_requests_in_flight{job="inventory-service"})', "in flight {{replica}}")],
-   0, 40, 12, desc="Dashed: each replica's current concurrency limit (adaptive mode moves it between MIN and MAX). "
+   0, 40, 12, desc="Dashed: each replica's concurrency limit (CONCURRENCY_LIMIT). "
    "Solid: requests it is handling right now. When in-flight touches the limit, new requests are shed with 503. "
    "In-flight is sampled at each scrape, so short spikes can be missed.",
    overrides=[{"matcher":{"id":"byRegexp","options":"^limit .*"},
