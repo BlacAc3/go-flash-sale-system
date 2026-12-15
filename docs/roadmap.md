@@ -14,6 +14,7 @@ Where the project is and where it's going. The full original plan, including why
 | 4. Load balancing | Traefik, 3 inventory replicas, P2C, health checks, retries, self-healing, load tester | [Load balancing](load-balancing.md) |
 | 5. Scaled gateway | Rate limiter moved to Redis, 3 gateway replicas behind Traefik's public entrypoint | [Rate limiting](rate-limiting.md) |
 | 6. Metrics and dashboards | Prometheus metrics in every service (`pkg/metrics`), Traefik and Redis metrics, provisioned Grafana dashboard | [Observability](observability.md) |
+| 7. Concurrency limits | Traefik in-flight ceiling (200) + adaptive AIMD limit per inventory replica (`pkg/limiter`), goodput in lbtest | [Concurrency limiting](concurrency-limiting.md) |
 
 ## Next ⏳
 
@@ -45,6 +46,12 @@ Metrics and dashboards are done ([Observability](observability.md)). Still to do
 - **CI/CD**: GitHub Actions running lint, `go test -race`, `govulncheck`, image builds
 - **Infrastructure as code**: Terraform on the AWS free tier
 - **Final load test**: 10,000 users competing for 100 tickets; exactly 100 paid orders
+
+### Concurrency limiting, part 2
+- **Client backoff in lbtest**: honour `Retry-After` so rejected workers stop hammering, and measure again
+- **Smarter adaptive signal**: smooth latency over longer windows and add an absolute threshold, so a 1 ms → 2 ms change isn't treated as queueing (see [what the results teach](concurrency-limiting.md#what-the-results-teach))
+- **Run the load generator on another machine**, so the measured peak is the service's, not the laptop's
+- A concurrency limit in the gateway, so overload is turned away before the proxy hop
 
 ### Known gaps
 - Traefik, Redis and Kafka are single copies. If one stops, the system stops.

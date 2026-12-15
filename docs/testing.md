@@ -45,6 +45,9 @@ The Redis tests talk to a **real Redis on `localhost:6379`**. Start it with `cd 
 | `TestRefillOverTime` | same | Tokens come back at the configured rate |
 | `TestSharedAcrossReplicas` | same | 3 limiter instances × 50 goroutines still allow exactly 20 in total |
 | `TestClientIP` | same | The rightmost `X-Forwarded-For` entry is used; spoofed entries are ignored |
+| `TestNextLimit` | `pkg/limiter/limiter_test.go` | The AIMD rules: back off on queueing, grow when the limit is used, clamp to MIN/MAX, hold on an empty window |
+| `TestMiddlewareShedsOverLimit` | same | With limit 2 and 2 requests in progress, a 3rd gets `503` + `Retry-After` |
+| `TestOffModeNeverSheds`, `TestAdaptiveBacksOffUnderQueueing` | same | `off` lets everything through; a latency jump lowers the adaptive limit |
 
 ## System tests
 
@@ -75,6 +78,7 @@ scripts/lb-test.sh -n 800000 -c 30
 - **REQUESTS / SHARE**: how many requests each replica handled. An even split means the replicas are equally healthy.
 - **AVG / P95 LATENCY**: average time per request, and the time 95% of requests stayed under.
 - **status codes**: `202` = ticket sold, `410` = sold out. **`202` must equal the stock you seeded**: more would mean overselling. Here 600,000 seeded → exactly 600,000 sold.
+- **goodput / OK / P95 OK** (added with the concurrency limits): successful responses per second and their latency. Once requests get rejected (`503` from a replica's limiter, `429` from Traefik's ceiling), plain req/s also counts those fast rejections, so goodput is the honest number. Traefik's `429`s have no `X-Served-By`, so they're listed under `(traefik)`.
 
 Check the stock afterwards. It must be exactly 0, never negative:
 ```bash
@@ -84,6 +88,17 @@ docker exec flashsale-redis redis-cli GET ticket:evt-1:stock
 > If you see **only `410`s**, the stock ran out in an earlier run. Seed again. A sold-out run still measures load balancing, but it only exercises the cheapest path (no write, no Kafka event): 9,708 req/s sold out vs 8,148 req/s when actually selling.
 
 Each sale leaves a Redis key for 10 minutes and a Kafka message, so very large runs use real memory and disk.
+
+### Concurrency sweep
+
+Same tool, increasing the number of concurrent workers to find where throughput peaks and latency takes off:
+
+```bash
+scripts/seed-stock.sh evt-1 3000000
+for c in 1 5 10 25 50 100 200 400 800; do scripts/lb-test.sh -n 60000 -c $c | grep -E 'concurrent|goodput|status'; done
+```
+
+Run it with the limits off, fixed and adaptive to compare. See [Concurrency limiting](concurrency-limiting.md#results) for the commands and the measured tables.
 
 ### Rate limiting
 
@@ -138,5 +153,8 @@ Expect `healthz 200` in a few milliseconds: health checks don't depend on Redis.
 | Rate limit, 60 requests through 3 gateways | ~23 allowed (burst 20 + refill) |
 | Spoofed `X-Forwarded-For` × 40 | 20 allowed: spoofing doesn't help |
 | Redis paused | `/healthz` 200 in ~3 ms |
+| Concurrency sweep, no limits | peak ~8–9.5k ok/s at 200 workers; p95 181 ms at 800 |
+| Same, Traefik ceiling 200 + fixed 67/replica | no rejections up to 200 workers; at 800, 20% rejected (`429`), p95 140 ms |
+| `/healthz` during an 800-worker run | 15/15 `200`, all replicas stayed up in Traefik |
 
 All numbers come from one laptop running everything in Docker, so the absolute speeds depend on your machine. The **shares, counts and "never oversold"** results should match on any machine.

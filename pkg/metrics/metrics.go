@@ -94,6 +94,19 @@ func NewCounterVec(name, help string, labels []string, initValues ...[]string) *
 	return c
 }
 
+// NewGaugeFunc registers a gauge (with the replica label) whose value is read
+// from fn at scrape time. Use it for values the code already keeps, like a
+// current limit, so there's nothing to keep in sync.
+func NewGaugeFunc(name, help string, fn func() float64) {
+	promauto.With(reg).NewGaugeFunc(prometheus.GaugeOpts{Name: name, Help: help}, fn)
+}
+
+// NewCounterFunc registers a counter (with the replica label) whose value is
+// read from fn at scrape time. fn must only ever go up.
+func NewCounterFunc(name, help string, fn func() float64) {
+	promauto.With(reg).NewCounterFunc(prometheus.CounterOpts{Name: name, Help: help}, fn)
+}
+
 // Serve exposes /metrics on addr (e.g. ":9091") in the background.
 //
 // It's a separate port on purpose: Traefik routes only the service's main

@@ -238,10 +238,18 @@ Grafana is configured entirely from files (**provisioning**), so a fresh `docker
 | [`provisioning/datasources/prometheus.yml`](../build/monitoring/grafana/provisioning/datasources/prometheus.yml) | "There is a Prometheus at `http://prometheus:9090`", with the fixed uid `prometheus` |
 | [`provisioning/dashboards/dashboards.yml`](../build/monitoring/grafana/provisioning/dashboards/dashboards.yml) | "Load every JSON file in `/var/lib/grafana/dashboards`" |
 | [`dashboards/flash-sale.json`](../build/monitoring/grafana/dashboards/flash-sale.json) | The dashboard: each panel is a PromQL query and how to draw it. Every panel points at the data source by the uid `prometheus`. |
+| [`generate_dashboard.py`](../build/monitoring/grafana/generate_dashboard.py) | Writes `flash-sale.json`. Hand-editing hundreds of lines of JSON is error-prone, so the panels are described in a short Python script instead. |
 
 Login is disabled (anonymous admin) and the port is bound to `127.0.0.1`. That's fine for learning on your own machine, and not OK anywhere else.
 
-You can edit the dashboard in the UI, but changes live only in the `grafana-data` volume. To keep them, use **Share → Export → Save to file** and replace `flash-sale.json`.
+To change the dashboard, edit `generate_dashboard.py` and run it (standard library only, no installs):
+
+```bash
+python3 build/monitoring/grafana/generate_dashboard.py
+# Grafana re-reads the folder every 10 s, so just refresh the browser
+```
+
+You can also edit in the Grafana UI, but those changes live only in the `grafana-data` volume and the next regeneration overwrites `flash-sale.json`. Copy anything you want to keep into the script.
 
 ### The panels
 
@@ -261,6 +269,10 @@ You can edit the dashboard in the UI, but changes live only in the `grafana-data
 | | Inventory p95 per replica | Which replica is slow? |
 | | p95 through Traefik, per service | What users feel, including retries |
 | | In-flight requests per replica | What P2C uses to choose |
+| Concurrency limiter | Concurrency limit vs in-flight per replica | Dashed: each replica's limit. Solid: its in-flight requests. Touching = shedding |
+| | Total in-flight vs Traefik ceiling | All replicas together against the red 200 line |
+| | Shed by replica limiter / s (503) | Which replica is turning requests away |
+| | Rejected by Traefik ceiling / s (429) | Requests stopped before reaching any replica |
 | Health & resources | Replica health | `traefik_service_server_up` over time |
 | | Scrape status (`up`) | Can Prometheus reach every target? |
 | | Kafka messages / s | Delivered vs failed |
@@ -323,6 +335,8 @@ In the dashboard, `[1m]` is written `[$__rate_interval]`. Grafana replaces it wi
 | `inventory_reservations_total` | counter | `result`, `replica` | inventory |
 | `inventory_kafka_messages_total` | counter | `result`, `replica` | inventory |
 | `gateway_rate_limit_decisions_total` | counter | `result`, `replica` | gateway |
+| `concurrency_limit` | gauge | `replica` | inventory ([Concurrency limiting](concurrency-limiting.md)) |
+| `concurrency_limit_shed_total` | counter | `replica` | inventory |
 | `go_*`, `process_*` | various | `replica` | both services |
 | `traefik_entrypoint_requests_total`, `traefik_service_requests_total`, `traefik_service_request_duration_seconds`, `traefik_service_server_up` | | `entrypoint` / `service`, `code`, `url` | Traefik |
 | `redis_key_value`, `redis_commands_processed_total`, `redis_memory_used_bytes`, … | | | redis-exporter |

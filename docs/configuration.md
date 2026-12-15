@@ -49,6 +49,8 @@ Set them in your shell or in `build/.env` (not committed).
 | :--- | :--- | :--- |
 | `GATEWAY_HOST_PORT` | `8080` | Port on your machine for the API |
 | `INVENTORY_LB_STRATEGY` | `p2c` | How Traefik picks an inventory replica: `p2c`, `wrr` (round-robin), `hrw`, `leasttime` |
+| `INVENTORY_MAX_INFLIGHT` | `200` | Traefik ceiling: most requests in flight to all inventory replicas together. Over it: `429`. See [Concurrency limiting](concurrency-limiting.md) |
+| `CONCURRENCY_LIMIT_*` | see below | Passed through to every inventory replica, so experiments don't need compose edits |
 
 ## API Gateway settings
 
@@ -76,6 +78,11 @@ Replicas: `deploy.replicas: 3`.
 | `CHAOS_ENABLED` | `true` | Enables `POST /debug/crash`. **Never enable in production.** |
 | `METRICS_PORT` | `9091` | Port of the internal `/metrics` endpoint |
 | `ARTIFICIAL_DELAY_MS` | `0` (`200` on `inventory-slow`) | Adds a delay to every reservation, for load-balancing demos |
+| `CONCURRENCY_LIMIT_MODE` | `adaptive` | `adaptive` (AIMD between MIN and MAX), `fixed` (always MAX) or `off` |
+| `CONCURRENCY_LIMIT_MIN` | `10` | Lowest adaptive limit |
+| `CONCURRENCY_LIMIT_MAX` | `67` | Highest adaptive limit; the limit in `fixed` mode. 67 × 3 replicas ≈ the 200 ceiling |
+| `CONCURRENCY_LIMIT_INITIAL` | `20` | Adaptive starting limit |
+| `CONCURRENCY_LIMIT_TOLERANCE` | `2.0` | Back off when a 250 ms window's average latency exceeds this × baseline |
 
 Replicas: `deploy.replicas: 3`. Reservations are held for 10 minutes (set in `inventory_handler.go`).
 
@@ -94,7 +101,8 @@ Replicas: `deploy.replicas: 3`. Reservations are held for 10 minutes (set in `in
 | `build/monitoring/prometheus/prometheus.yml` | What Prometheus scrapes, and how often (5 s) |
 | `build/monitoring/grafana/provisioning/datasources/prometheus.yml` | Connects Grafana to Prometheus |
 | `build/monitoring/grafana/provisioning/dashboards/dashboards.yml` | Tells Grafana to load the dashboard folder |
-| `build/monitoring/grafana/dashboards/flash-sale.json` | The Flash Sale dashboard |
+| `build/monitoring/grafana/dashboards/flash-sale.json` | The Flash Sale dashboard (generated, don't edit by hand) |
+| `build/monitoring/grafana/generate_dashboard.py` | Generates the dashboard JSON: `python3 build/monitoring/grafana/generate_dashboard.py` |
 
 Prometheus keeps 2 days of data in the `prometheus-data` volume. `docker compose down -v` deletes it.
 
@@ -120,4 +128,4 @@ Run from the repository root.
 | `X-Gateway-Instance` | gateway | Which gateway replica answered |
 | `X-Served-By` | inventory | Which inventory replica answered |
 | `X-RateLimit-Limit` / `X-RateLimit-Remaining` | gateway | Burst size / tokens left |
-| `Retry-After` | gateway | Seconds to wait after a `429` |
+| `Retry-After` | gateway, inventory | Seconds to wait after the gateway's rate-limit `429`, or after an inventory replica's concurrency-limit `503`. Traefik's in-flight ceiling `429` has **no** `Retry-After`. |

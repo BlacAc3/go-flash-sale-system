@@ -32,6 +32,17 @@ func main() {
 
 	proxy := httputil.NewSingleHostReverseProxy(target)
 
+	// NewSingleHostReverseProxy rewrites the URL but keeps the client's Host
+	// header (e.g. localhost:8088). Send the upstream's own host instead:
+	// it's what a proxy should do, and Traefik's in-flight ceiling groups
+	// requests by Host, so every request to the inventory service must carry
+	// the same one to share a single counter.
+	director := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		director(req)
+		req.Host = target.Host
+	}
+
 	// Reuse upstream connections. http.DefaultTransport keeps only 2 idle
 	// connections per host, so under load the proxy would open and close a
 	// TCP connection per request, burning ephemeral ports (TIME_WAIT) and

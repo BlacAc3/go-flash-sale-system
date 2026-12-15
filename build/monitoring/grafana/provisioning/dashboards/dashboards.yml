@@ -5,6 +5,6 @@ providers:
   - name: flash-sale
     folder: Flash Sale
     type: file
-    allowUiUpdates: true       # you can edit in the UI; to keep changes, export the JSON into the folder
+    allowUiUpdates: true       # UI edits are lost on regeneration; change generate_dashboard.py instead
     options:
       path: /var/lib/grafana/dashboards

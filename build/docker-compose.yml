@@ -133,12 +133,25 @@ services:
       - traefik.enable=true
       - traefik.http.routers.inventory.rule=PathPrefix(`/api/v1/tickets`)
       - traefik.http.routers.inventory.entrypoints=web
+      # Hard ceiling: at most 200 requests in flight across ALL inventory
+      # replicas (the measured throughput peak, see docs/concurrency-limiting.md).
+      # Beyond that Traefik answers 429 at once instead of queueing.
+      # requesthost groups by Host header, so every gateway replica and
+      # lbtest share one counter (the default, client IP, would give each
+      # gateway replica its own 200). Lift it for experiments:
+      #   INVENTORY_MAX_INFLIGHT=100000 docker compose up -d
+      - traefik.http.middlewares.inventory-inflight.inflightreq.amount=${INVENTORY_MAX_INFLIGHT:-200}
+      - traefik.http.middlewares.inventory-inflight.inflightreq.sourcecriterion.requesthost=true
       # Retry on a different replica if one fails to answer (crash, restart).
+      # Only connection errors are retried, NOT 503 responses: a request
+      # shed by a replica's concurrency limiter goes back to the client,
+      # which should retry after Retry-After.
       # Safe for POST /reserve because it is idempotent per user: the Redis
       # Lua script allows one active reservation per user (409 on repeat).
       - traefik.http.middlewares.inventory-retry.retry.attempts=3
       - traefik.http.middlewares.inventory-retry.retry.initialinterval=50ms
-      - traefik.http.routers.inventory.middlewares=inventory-retry
+      # Ceiling first, so retries happen inside it and can't exceed 200.
+      - traefik.http.routers.inventory.middlewares=inventory-inflight,inventory-retry
       - traefik.http.services.inventory.loadbalancer.server.port=8081
       # Power of two choices: pick 2 replicas at random, send to the one
       # with fewer in-flight requests. Override to compare with round-robin:
@@ -160,6 +173,14 @@ services:
       KAFKA_TOPIC: "ticket.reserved"
       METRICS_PORT: "9091"
       CHAOS_ENABLED: "true"          # dev only: enables POST /debug/crash
+      # Per-replica concurrency limiter (pkg/limiter). MAX ≈ 200/3, so three
+      # replicas at full limit still stay under the Traefik ceiling.
+      # Mode: adaptive | fixed (always MAX) | off.
+      CONCURRENCY_LIMIT_MODE: "${CONCURRENCY_LIMIT_MODE:-adaptive}"
+      CONCURRENCY_LIMIT_MIN: "${CONCURRENCY_LIMIT_MIN:-10}"
+      CONCURRENCY_LIMIT_MAX: "${CONCURRENCY_LIMIT_MAX:-67}"
+      CONCURRENCY_LIMIT_INITIAL: "${CONCURRENCY_LIMIT_INITIAL:-20}"
+      CONCURRENCY_LIMIT_TOLERANCE: "${CONCURRENCY_LIMIT_TOLERANCE:-2.0}"
     depends_on:
       redis:
         condition: service_healthy

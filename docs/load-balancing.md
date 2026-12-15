@@ -65,10 +65,11 @@ labels:
   # ROUTER: which requests go here?
   - traefik.http.routers.inventory.rule=PathPrefix(`/api/v1/tickets`)      #   paths starting with /api/v1/tickets
   - traefik.http.routers.inventory.entrypoints=web                         #   arriving on the internal port only
-  - traefik.http.routers.inventory.middlewares=inventory-retry             #   passing through the retry middleware
+  - traefik.http.routers.inventory.middlewares=inventory-inflight,inventory-retry  # through the in-flight ceiling, then retry
   # MIDDLEWARE: what happens on the way?
   - traefik.http.middlewares.inventory-retry.retry.attempts=3
   - traefik.http.middlewares.inventory-retry.retry.initialinterval=50ms
+  # (inventory-inflight, the 200-request ceiling, is explained in concurrency-limiting.md)
   # SERVICE: how to reach the replicas?
   - traefik.http.services.inventory.loadbalancer.server.port=8081          #   the port the Go app listens on
   - traefik.http.services.inventory.loadbalancer.strategy=${INVENTORY_LB_STRATEGY:-p2c}
@@ -127,6 +128,8 @@ docker compose -f build/docker-compose.yml ps inventory-service   # watch it res
 ## Retries
 
 When a replica crashes, requests that were already on their way to it fail. The `inventory-retry` middleware tries those again (up to 3 attempts), and P2C will usually pick a different replica.
+
+It only retries **connection errors** (no answer at all). A replica that *answers* `503`, e.g. because its concurrency limit is full, is not retried: that response goes back to the client with `Retry-After`. See [Concurrency limiting](concurrency-limiting.md#reject-dont-queue).
 
 **Retrying a purchase is normally dangerous**: could it buy two tickets? Here it's safe because reservations are **idempotent per user**: the Lua script allows one active reservation per user per event, so a duplicate attempt gets `409` and never a second ticket. See [Architecture](architecture.md#how-double-booking-is-prevented).
 

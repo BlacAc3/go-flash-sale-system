@@ -2,6 +2,10 @@
 // and reports how many requests each replica served (via the X-Served-By
 // response header) and how fast each replica was.
 //
+// Once concurrency limits shed load, "req/s" counts fast rejections too, so it
+// also reports goodput (2xx responses per second) and latency over 2xx only:
+// the numbers that say how well real work is being served.
+//
 // It talks to Traefik directly (http://traefik:80), so it must run inside the
 // Docker network, and it sets X-User-ID itself, standing in for the gateway.
 // That bypasses the gateway's rate limiter, which would otherwise throttle a
@@ -94,11 +98,13 @@ func main() {
 	type stats struct {
 		count     int
 		latencies []time.Duration
+		ok        []time.Duration // 2xx only
 	}
 	perReplica := map[string]*stats{}
 	statuses := map[int]int{}
 	errors := 0
 	errorKinds := map[string]int{}
+	var allOK []time.Duration
 
 	for r := range results {
 		if r.err != nil {
@@ -107,6 +113,11 @@ func main() {
 			continue
 		}
 		statuses[r.status]++
+		if r.replica == "" {
+			// Traefik's in-flight ceiling answers 429 itself, before any
+			// replica sees the request, so there's no X-Served-By header.
+			r.replica = "(traefik)"
+		}
 		s, ok := perReplica[r.replica]
 		if !ok {
 			s = &stats{}
@@ -114,10 +125,17 @@ func main() {
 		}
 		s.count++
 		s.latencies = append(s.latencies, r.latency)
+		if r.status >= 200 && r.status < 300 {
+			s.ok = append(s.ok, r.latency)
+			allOK = append(allOK, r.latency)
+		}
 	}
 
-	fmt.Printf("\n%d requests, %d concurrent, %.1fs, %.0f req/s\n\n",
+	fmt.Printf("\n%d requests, %d concurrent, %.1fs, %.0f req/s\n",
 		*total, *concurrency, elapsed.Seconds(), float64(*total)/elapsed.Seconds())
+	fmt.Printf("goodput: %d ok (2xx), %.0f ok/s, p95 of ok %v, rejected/failed %d\n\n",
+		len(allOK), float64(len(allOK))/elapsed.Seconds(),
+		p95(allOK).Round(time.Millisecond), *total-len(allOK))
 
 	names := make([]string, 0, len(perReplica))
 	for name := range perReplica {
@@ -126,12 +144,13 @@ func main() {
 	sort.Slice(names, func(a, b int) bool { return perReplica[names[a]].count > perReplica[names[b]].count })
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "REPLICA\tREQUESTS\tSHARE\tAVG LATENCY\tP95 LATENCY\t")
+	fmt.Fprintln(tw, "REPLICA\tREQUESTS\tSHARE\tAVG LATENCY\tP95 LATENCY\tOK\tP95 OK\t")
 	for _, name := range names {
 		s := perReplica[name]
-		fmt.Fprintf(tw, "%s\t%d\t%.1f%%\t%v\t%v\t%s\n",
+		fmt.Fprintf(tw, "%s\t%d\t%.1f%%\t%v\t%v\t%d\t%v\t%s\n",
 			name, s.count, 100*float64(s.count)/float64(*total),
 			avg(s.latencies).Round(time.Millisecond), p95(s.latencies).Round(time.Millisecond),
+			len(s.ok), p95(s.ok).Round(time.Millisecond),
 			bar(s.count, *total))
 	}
 	tw.Flush()
@@ -160,6 +179,9 @@ func avg(ds []time.Duration) time.Duration {
 }
 
 func p95(ds []time.Duration) time.Duration {
+	if len(ds) == 0 {
+		return 0
+	}
 	sorted := append([]time.Duration(nil), ds...)
 	sort.Slice(sorted, func(a, b int) bool { return sorted[a] < sorted[b] })
 	return sorted[(len(sorted)*95)/100]
