@@ -1,0 +1,104 @@
+# Configuration reference
+
+[← Back to README](../README.md)
+
+Everything you can change, in one place. All of it is set in `build/docker-compose.yml`.
+
+- [Ports](#ports)
+- [Compose variables](#compose-variables)
+- [API Gateway settings](#api-gateway-settings)
+- [Inventory Service settings](#inventory-service-settings)
+- [Redis keys](#redis-keys)
+- [Scripts](#scripts)
+- [HTTP headers](#http-headers)
+
+---
+
+## Ports
+
+| On your machine | Goes to | What |
+| :--- | :--- | :--- |
+| `8080` (`GATEWAY_HOST_PORT`) | Traefik `public` :8000 → gateways | **The API.** The only way in. |
+| `8090` | Traefik :8080 | Traefik dashboard: http://localhost:8090/dashboard/ |
+| `8082` | Kafka UI | http://localhost:8082 |
+| `6379` | Redis | For `redis-cli` and unit tests |
+| `29092` | Kafka | For Kafka clients running on your machine |
+
+Inside the Docker network only (not reachable from your machine):
+
+| Address | What |
+| :--- | :--- |
+| `traefik:80` | Traefik `web` entrypoint → inventory replicas |
+| `api-gateway:8080` | Each gateway replica |
+| `inventory-service:8081` | Each inventory replica |
+| `kafka:9092` | Kafka, for containers |
+
+> ⚠️ These ports are published on all network interfaces (`0.0.0.0`), and the dashboards, Redis and Kafka have no password. On a shared network, other people can reach them. To keep them private to your machine, prefix them with `127.0.0.1:` in the compose file, e.g. `"127.0.0.1:8090:8080"`.
+
+## Compose variables
+
+Set them in your shell or in `build/.env` (not committed).
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `GATEWAY_HOST_PORT` | `8080` | Port on your machine for the API |
+| `INVENTORY_LB_STRATEGY` | `p2c` | How Traefik picks an inventory replica: `p2c`, `wrr` (round-robin), `hrw`, `leasttime` |
+
+## API Gateway settings
+
+| Variable | Compose value | Meaning |
+| :--- | :--- | :--- |
+| `PORT` | `8080` | Port the gateway listens on inside its container |
+| `JWT_SECRET` | `super-secret-flash-sale-key` | Secret used to verify login tokens. **Dev only.** Use a real secret store in production. |
+| `INVENTORY_SERVICE_URL` | `http://traefik:80` | Where to forward ticket requests |
+| `REDIS_ADDR` | `redis:6379` | Redis for rate-limit buckets |
+| `RATE_LIMIT_RPS` | `10` | Tokens added per second |
+| `RATE_LIMIT_BURST` | `20` | Bucket size |
+| `TRUST_PROXY_HEADERS` | `true` | Take the client IP from `X-Forwarded-For` (only safe behind Traefik) |
+
+Replicas: `deploy.replicas: 3`.
+
+## Inventory Service settings
+
+| Variable | Compose value | Meaning |
+| :--- | :--- | :--- |
+| `PORT` | `8081` | Listen port |
+| `REDIS_ADDR` | `redis:6379` | Stock and reservations |
+| `KAFKA_BROKERS` | `kafka:9092` | Kafka address |
+| `KAFKA_TOPIC` | `ticket.reserved` | Topic for reservation events |
+| `CHAOS_ENABLED` | `true` | Enables `POST /debug/crash`. **Never enable in production.** |
+| `ARTIFICIAL_DELAY_MS` | `0` (`200` on `inventory-slow`) | Adds a delay to every reservation, for load-balancing demos |
+
+Replicas: `deploy.replicas: 3`. Reservations are held for 10 minutes (set in `inventory_handler.go`).
+
+## Redis keys
+
+| Key | Type | Written by | Meaning |
+| :--- | :--- | :--- | :--- |
+| `ticket:<event>:stock` | string (number) | `seed-stock.sh`, inventory | Tickets left |
+| `ticket:<event>:lock:<user>` | string, 10-min expiry | inventory | This user's order id: one reservation per user |
+| `ratelimit:ip:<ip>` | hash `{tokens, ts}`, ~3 s expiry | gateway | That client's token bucket |
+
+## Scripts
+
+Run from the repository root.
+
+| Script | What it does | Usage |
+| :--- | :--- | :--- |
+| `scripts/seed-stock.sh` | Sets ticket stock in Redis | `seed-stock.sh [event=evt-1] [stock=100]` |
+| `scripts/make-token.py` | Prints a signed JWT for a user | `make-token.py [user=user-1] [ttl_seconds=3600]` (uses `$JWT_SECRET` if set) |
+| `scripts/ratelimit-test.sh` | N concurrent requests through the public port; counts status codes and gateway replicas | `ratelimit-test.sh [n=60] [port=$GATEWAY_HOST_PORT or 8080]` |
+| `scripts/lb-test.sh` | Runs `tools/lbtest` inside the Docker network against Traefik | `lb-test.sh [-n 600] [-c 30] [-event evt-1] [-url …]` |
+| `scripts/crash-replica.sh` | Crashes an inventory replica through `/debug/crash` | `crash-replica.sh [container]` (default: the first replica) |
+
+## HTTP headers
+
+| Header | Set by | Meaning |
+| :--- | :--- | :--- |
+| `Authorization: Bearer <jwt>` | you | Login token (required) |
+| `X-Forwarded-For` | Traefik | Client IP chain; the gateway trusts the rightmost entry |
+| `X-User-ID` | gateway | User from the JWT, passed to inventory. Clients can't set it, because inventory is unreachable from outside. |
+| `X-Gateway-Instance` | gateway | Which gateway replica answered |
+| `X-Served-By` | inventory | Which inventory replica answered |
+| `X-RateLimit-Limit` / `X-RateLimit-Remaining` | gateway | Burst size / tokens left |
+| `Retry-After` | gateway | Seconds to wait after a `429` |
