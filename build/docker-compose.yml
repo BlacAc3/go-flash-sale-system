@@ -69,9 +69,13 @@ services:
         condition: service_healthy
 
   # ---------------------------------------------------------------------------
-  # Traefik - Internal Load Balancer
+  # Traefik - Load Balancer (two entrypoints, two tiers)
   # Watches the Docker socket, discovers every container labelled
-  # traefik.enable=true, and round-robins traffic across healthy replicas.
+  # traefik.enable=true, and balances traffic across healthy replicas.
+  #   public :8000  -> published on the host  -> api-gateway replicas
+  #   web    :80    -> internal network only  -> inventory-service replicas
+  # A router only listens on the entrypoints it names, so nothing on the
+  # public entrypoint can reach inventory without going through a gateway.
   # ---------------------------------------------------------------------------
   traefik:
     image: traefik:v3.6
@@ -80,13 +84,19 @@ services:
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
       - --entrypoints.web.address=:80
+      - --entrypoints.public.address=:8000
       - --api.dashboard=true
       - --api.insecure=true          # dashboard on :8080 inside the container (dev only)
       - --accesslog=true
     ports:
+      - "${GATEWAY_HOST_PORT:-8080}:8000"   # public API; override if 8080 is taken: GATEWAY_HOST_PORT=8088
       - "8090:8080"                  # Traefik dashboard -> http://localhost:8090
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+    logging:
+      options:
+        max-size: "10m"              # access log is one line per request; cap it
+        max-file: "3"
     networks:
       - flashsale-net
 
@@ -160,16 +170,32 @@ services:
       ARTIFICIAL_DELAY_MS: "200"
 
   # ---------------------------------------------------------------------------
-  # API Gateway
+  # API Gateway (horizontally scaled behind Traefik's public entrypoint)
+  # Safe to scale because the rate limiter state lives in Redis: all replicas
+  # share one token bucket per client IP.
   # ---------------------------------------------------------------------------
   api-gateway:
     build:
       context: ..
       dockerfile: services/api-gateway/Dockerfile
-    container_name: api-gateway
+    deploy:
+      replicas: 3
     restart: unless-stopped
-    ports:
-      - "${GATEWAY_HOST_PORT:-8080}:8080"   # override if 8080 is taken: GATEWAY_HOST_PORT=8088
+    expose:
+      - "8080"
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.gateway.rule=PathPrefix(`/`)
+      - traefik.http.routers.gateway.entrypoints=public
+      - traefik.http.services.gateway.loadbalancer.server.port=8080
+      - traefik.http.services.gateway.loadbalancer.strategy=p2c
+      - traefik.http.services.gateway.loadbalancer.healthcheck.path=/healthz
+      - traefik.http.services.gateway.loadbalancer.healthcheck.interval=5s
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
     networks:
       - flashsale-net
     environment:
@@ -177,6 +203,15 @@ services:
       JWT_SECRET: "super-secret-flash-sale-key"
       # Gateway talks to the load balancer, never to a single replica
       INVENTORY_SERVICE_URL: "http://traefik:80"
+      REDIS_ADDR: "redis:6379"
+      RATE_LIMIT_RPS: "10"
+      RATE_LIMIT_BURST: "20"
+      # Traefik sits in front and sets X-Forwarded-For to the real client IP.
+      TRUST_PROXY_HEADERS: "true"
     depends_on:
-      - traefik
-      - inventory-service
+      redis:
+        condition: service_healthy
+      traefik:
+        condition: service_started
+      inventory-service:
+        condition: service_started

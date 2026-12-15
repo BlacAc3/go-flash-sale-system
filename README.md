@@ -25,7 +25,11 @@ When evaluating **Go**, **Node.js**, and **Python** for a distributed flash-sale
 
 ```mermaid
 flowchart TD
-    Client(["Millions of Concurrent Users"]) -->|HTTP / REST| Gateway["API Gateway (Go / Chi or Fiber)<br/>• JWT Authentication<br/>• Redis Rate Limiter (Token Bucket)"]
+    Client(["Millions of Concurrent Users"]) -->|HTTP / REST| Edge["Traefik public entrypoint :8000<br/>• P2C across gateway replicas<br/>• Sets X-Forwarded-For"]
+
+    Edge --> Gateway["API Gateway (Go / Chi) × N replicas<br/>• JWT Authentication<br/>• Redis Rate Limiter (Token Bucket, shared)"]
+
+    Gateway -->|Token bucket per client IP| Redis
     
     Gateway -->|HTTP| LB["Traefik (Internal Load Balancer)<br/>• Docker service discovery<br/>• P2C strategy + health checks"]
 
@@ -67,7 +71,10 @@ flowchart TD
 [1. User Request]
         │
         ▼
-[API Gateway] ──(Rate Limit Exceeded? 429)──► Return Error
+[Traefik :8000] ──(P2C: pick a healthy gateway replica)
+        │
+        ▼
+[API Gateway (replica 1..N)] ──(Rate Limit Exceeded? 429)──► Return Error
         │ (Passed)
         ▼
 [Traefik] ──(P2C: pick 2 healthy replicas, send to the less busy one)
@@ -275,7 +282,103 @@ After:   client → api-gateway → Traefik → inventory-service #1 | #2 | #3
 | Load tester with connection reuse | zero errors, 8,454 req/s |
 
 > **Why this is safe**: Inventory is stateless. All stock and reservation state lives in Redis, so any replica can serve any request.
-> **Known limitation**: the gateway's rate limiter is in-memory, so the gateway stays at 1 replica. Scaling it would multiply each client's limit by N. Move the limiter to Redis before scaling the gateway.
+> **Follow-up**: the gateway's original rate limiter was in-memory, so scaling the gateway would have multiplied each client's limit by N. Phase 3.6 moves it to Redis and scales the gateway.
+
+---
+
+### Phase 3.6: Distributed Rate Limiter & Scaled Gateway ✅
+**Objective**: Run several gateway replicas while every client still gets exactly one rate-limit budget.
+
+#### The problem
+The first limiter (`golang.org/x/time/rate`) kept one token bucket per IP in a Go `map` inside each gateway process. With 3 gateway replicas, a client got 3 buckets: up to 3 × burst requests. The fix is to keep the bucket in one shared place, Redis, and update it atomically.
+
+#### How a token bucket works
+Each client has a bucket that holds at most `burst` tokens (default **20**) and refills at `rate` tokens per second (default **10**).
+- Every request takes 1 token. No token left → `429 Too Many Requests`.
+- A client that has been idle starts with a full bucket, so short bursts are fine; sustained traffic is capped at `rate` per second.
+- Tokens are refilled *lazily*: the bucket stores only `tokens` and `ts` (last update time). On each request the refill is computed as `elapsed × rate`, capped at `burst`. No background job is needed.
+
+Example with burst 20, rate 10/s: 60 requests in 0.3 s → 20 from the full bucket + ~3 refilled = **~23 allowed, 37 rejected**, however many gateway replicas share the load.
+
+#### The code, file by file
+
+| File | Responsibility |
+| :--- | :--- |
+| `services/api-gateway/internal/middleware/token_bucket.lua` | The algorithm. Runs inside Redis, atomically. |
+| `services/api-gateway/internal/middleware/rate_limiter.go` | Go side: `RedisRateLimiter.Allow`, the HTTP middleware, and `ClientIP`. |
+| `services/api-gateway/cmd/main.go` | Wiring: Redis client, config from env, which routes are limited. |
+| `services/api-gateway/internal/middleware/rate_limiter_test.go` | Tests against a real Redis. |
+
+**1. `token_bucket.lua`: the algorithm, atomic in Redis**
+```lua
+local t   = redis.call("TIME")                          -- Redis's clock, shared by all replicas
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local state  = redis.call("HMGET", key, "tokens", "ts")
+local tokens = tonumber(state[1]) or burst              -- unknown client: full bucket
+local ts     = tonumber(state[2]) or now
+tokens = math.min(burst, tokens + math.max(0, now - ts) * rate)   -- lazy refill
+if tokens >= 1 then tokens = tokens - 1; allowed = 1               -- take a token
+else retry_after = (1 - tokens) / rate end                         -- time until next token
+redis.call("HSET", key, "tokens", tokens, "ts", now)
+redis.call("EXPIRE", key, math.ceil(burst / rate) + 1)  -- idle buckets disappear
+return { tostring(allowed), tostring(tokens), tostring(retry_after) }
+```
+- **Why Lua?** Redis runs a script to completion before running any other command. Read → refill → take → write is one indivisible step, so two replicas can never both read "1 token left" and both spend it. Doing it as separate `GET`/`SET` calls from Go would be a race condition.
+- **Why `redis.call("TIME")`?** Replicas on different machines can have clocks that disagree. Using Redis's clock gives everyone one timeline.
+- **Why `tostring`?** Redis converts Lua numbers to integers in replies, which would drop the fractional tokens.
+- **Why `EXPIRE`?** After `burst / rate` seconds of silence the bucket would be full again anyway, so Redis can forget it. Memory stays proportional to *active* clients.
+
+**2. `rate_limiter.go`: the Go side**
+- The Lua file is compiled into the binary with `//go:embed token_bucket.lua`.
+- `NewRedisRateLimiter(client, rate, burst)` wraps it in `redis.NewScript`. `script.Run` uses `EVALSHA` (send only the script's hash) and falls back to `EVAL` (send the full script) the first time, so the script body isn't resent on every request.
+- `Allow(ctx, key)` runs the script on key `ratelimit:<key>` and returns a `Decision{Allowed, Remaining, RetryAfter}`.
+- `RateLimitMiddleware(limiter, trustProxy)` runs for each request:
+  1. `ClientIP` works out who the client is.
+  2. It calls `Allow` with a **50 ms timeout**, so a slow Redis can't stall the API.
+  3. If Redis fails, it **fails open**: it logs a warning and lets the request through. A limiter outage shouldn't become an API outage. (If Redis is down, inventory is down too, so this doesn't let a flood reach anything that works.)
+  4. It sets `X-RateLimit-Limit` and `X-RateLimit-Remaining`. When the request is rejected it returns `429` with `Retry-After` (seconds, rounded up).
+- `ClientIP(r, trustProxy)`: behind Traefik, `r.RemoteAddr` is Traefik's IP, which would put *every* client in one bucket. Traefik records the real client in `X-Forwarded-For` (`client, proxy1, proxy2`). Only the **rightmost** entry was written by our own proxy; anything to its left could come from the client. So the gateway takes the rightmost entry, and only when `TRUST_PROXY_HEADERS=true`.
+
+**3. `cmd/main.go`: the wiring**
+```go
+redisClient := redis.NewClient(&redis.Options{
+    Addr:                  getEnv("REDIS_ADDR", "localhost:6379"),
+    ContextTimeoutEnabled: true, // without this go-redis ignores the 50 ms context deadline
+})
+limiter := middleware.NewRedisRateLimiter(redisClient,
+    getEnvFloat("RATE_LIMIT_RPS", 10), int(getEnvFloat("RATE_LIMIT_BURST", 20)))
+
+r.Get("/healthz", ...)                    // NOT rate-limited, no Redis dependency
+r.Group(func(r chi.Router) {
+    r.Use(middleware.RateLimitMiddleware(limiter, trustProxy))   // 1. limit by IP (cheap, rejects floods early)
+    r.Use(middleware.JWTAuth(jwtSecret))                         // 2. then verify the token
+    r.HandleFunc("/api/v1/tickets/*", ...)                       // 3. then proxy to Traefik → inventory
+})
+```
+`/healthz` sits outside the limiter on purpose. If health checks needed Redis, a Redis slowdown would make Traefik mark *every* gateway unhealthy and remove them all.
+
+| Env var | Default | Meaning |
+| :--- | :--- | :--- |
+| `REDIS_ADDR` | `localhost:6379` | Redis holding the buckets |
+| `RATE_LIMIT_RPS` | `10` | Refill rate (tokens per second) |
+| `RATE_LIMIT_BURST` | `20` | Bucket size (max burst) |
+| `TRUST_PROXY_HEADERS` | `false` | Use `X-Forwarded-For` for the client IP. Set `true` only behind Traefik. |
+
+#### The gateway tier, scaled
+Traefik now has two entrypoints:
+- **`public` (:8000)**: published on the host as `${GATEWAY_HOST_PORT:-8080}`. It routes `PathPrefix(/)` to the `gateway` service: 3 replicas, P2C, health-checked.
+- **`web` (:80)**: internal only. It routes `/api/v1/tickets` to the `inventory` service.
+
+A router only listens on the entrypoints it names, so the public entrypoint can't reach inventory without going through a gateway. Each gateway response carries `X-Gateway-Instance`, and each inventory response carries `X-Served-By`.
+
+#### Verified behaviour
+
+| Test | Result |
+| :--- | :--- |
+| `TestSharedAcrossReplicas`: 3 limiter instances × 50 concurrent requests, burst 20 | exactly **20** allowed (in-memory limiters: 60) |
+| 60 concurrent requests from one IP through 3 gateway replicas | **23** × `202`, 37 × `429` (20 burst + ~3 refilled) |
+| 40 requests, each with a different fake `X-Forwarded-For` | **20** allowed: spoofing does not create new buckets |
+| Redis paused | `/healthz` answers in ~3 ms (outside the limiter). The limiter gives up after 50 ms and fails open. Before `ContextTimeoutEnabled` it hung for 5 s. Reservations still fail (`502`), because inventory itself needs Redis. |
 
 ---
 
@@ -414,56 +517,142 @@ ENTRYPOINT ["/service"]
 
 ---
 
-## 5. Running the Local Stack
+## 5. Build, Run, Use & Test
 
-All commands run from `build/`.
+### 5.1 Prerequisites
+- **Docker** with Compose v2 (`docker compose version`)
+- **Go 1.26+**, only for running unit tests and building outside Docker
+- **Python 3**, only for `scripts/make-token.py` (stdlib, no packages)
+- **curl**
+
+### 5.2 What runs where
+
+```
+host :8080 (GATEWAY_HOST_PORT) ─► Traefik "public" :8000 ─► api-gateway × 3 ─► Traefik "web" :80 ─► inventory-service × 3
+                                                                │                                         │
+                                                                └──────────── Redis (rate limits) ◄───────┴──► Kafka (ticket.reserved)
+```
+
+| Host URL / port | What |
+| :--- | :--- |
+| `http://localhost:${GATEWAY_HOST_PORT:-8080}` | Public API (Traefik → gateways). The **only** way in. |
+| http://localhost:8090 | Traefik dashboard: routers, services, replica health, strategy |
+| http://localhost:8082 | Kafka UI: topics and `ticket.reserved` events |
+| `localhost:6379` | Redis (stock, reservations, rate-limit buckets) |
+| `localhost:29092` | Kafka, for clients running on the host |
+
+### 5.3 Build and start
+
+All Compose commands run from `build/`:
 
 ```bash
 cd build
-docker compose up -d --build                  # Redis, Kafka, Traefik, 3× inventory, gateway
-docker compose ps                             # replicas show as build-inventory-service-1..3
-docker compose up -d --scale inventory-service=5   # scale replicas up/down at runtime
-docker compose down                           # stop everything
+docker compose up -d --build        # build images and start everything
+docker compose ps                   # all replicas should be "healthy"
+docker compose logs -f api-gateway  # follow logs (all gateway replicas)
+docker compose down                 # stop and remove containers (keeps volumes)
 ```
 
-**Host port overrides.** The gateway's host port comes from Compose variable interpolation: `"${GATEWAY_HOST_PORT:-8080}:8080"`. Compose takes the value from your shell environment, then from `build/.env`, and otherwise uses the default `8080`. If port 8080 is already in use on your machine:
+**Port 8080 already in use?** The public port uses Compose variable interpolation: `"${GATEWAY_HOST_PORT:-8080}:8000"`. Compose reads `GATEWAY_HOST_PORT` from your shell, then from `build/.env`, and otherwise uses `8080`:
 
 ```bash
-GATEWAY_HOST_PORT=8088 docker compose up -d   # one-off
-echo "GATEWAY_HOST_PORT=8088" > .env          # persistent (machine-specific, don't commit)
+GATEWAY_HOST_PORT=8088 docker compose up -d          # one-off
+echo "GATEWAY_HOST_PORT=8088" > .env                 # persistent (machine-specific; don't commit)
+```
+Every example below uses `$PORT`. Set it to match: `export PORT=8080` (or `8088`).
+
+**Scale replicas at runtime:**
+```bash
+docker compose up -d --scale inventory-service=5 --scale api-gateway=2
 ```
 
-| URL | What |
+**Build Go binaries without Docker** (from the repo root; `go.work` ties the modules together):
+```bash
+go build ./services/api-gateway/... ./services/inventory-service/...
+```
+
+### 5.4 Use the API
+
+```bash
+# 1. Load ticket stock for an event into Redis (key: ticket:<event>:stock)
+scripts/seed-stock.sh evt-1 100
+
+# 2. Get a JWT. The gateway expects HS256, a "user_id" claim, signed with JWT_SECRET
+TOKEN=$(scripts/make-token.py alice)
+
+# 3. Reserve a ticket
+curl -i -X POST localhost:$PORT/api/v1/tickets/reserve \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"event_id":"evt-1","ticket_count":1,"amount_cents":5000}'
+```
+
+| Response | Meaning |
 | :--- | :--- |
-| `http://localhost:${GATEWAY_HOST_PORT:-8080}` | API Gateway (only public entry point) |
-| http://localhost:8090 | Traefik dashboard (routers, services, replica health) |
-| http://localhost:8082 | Kafka UI |
-| `localhost:6379` / `localhost:29092` | Redis / Kafka from the host |
+| `202 Accepted` + `{"order_id":...,"status":"PENDING_PAYMENT"}` | Reserved; `ticket.reserved` event published to Kafka |
+| `409 Conflict` | This user already has an active reservation (10-min lock) |
+| `410 Gone` | Sold out (or the event was never seeded) |
+| `401 Unauthorized` | Missing, invalid or expired JWT |
+| `429 Too Many Requests` | Rate limit hit; see `Retry-After` |
+| `502 Bad Gateway` | No healthy inventory replica answered |
 
-**Verify load balancing** (needs an HS256 JWT signed with the gateway's `JWT_SECRET` and a `user_id` claim):
+Useful response headers: `X-Gateway-Instance` (gateway replica), `X-Served-By` (inventory replica), `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After`.
 
+Inspect state:
 ```bash
-for i in $(seq 1 9); do
-  curl -s -o /dev/null -D - -X POST localhost:8080/api/v1/tickets/reserve \
-    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    -d '{"event_id":"evt-1","ticket_count":1,"amount_cents":5000}' | grep -i x-served-by
-done
-curl -s localhost:8090/api/http/services/inventory@docker   # strategy + per-replica UP/DOWN
+docker exec flashsale-redis redis-cli GET ticket:evt-1:stock          # stock left
+docker exec flashsale-redis redis-cli --scan --pattern 'ratelimit:*'  # active rate-limit buckets
+curl -s localhost:8090/api/http/services/inventory@docker             # replicas, health, strategy
+curl -s localhost:8090/api/http/services/gateway@docker
 ```
 
-Different `X-Served-By` values show requests landing on different replicas.
+### 5.5 Unit tests
 
-**Load-balancing experiments** (repo root):
+Run them from the module you are testing. Redis-backed tests need Redis on `localhost:6379` (`docker compose up -d redis`) and **skip** themselves if it isn't running.
 
 ```bash
-scripts/seed-stock.sh evt-1 1000000                   # load stock into Redis
-scripts/lb-test.sh -n 600 -c 30                       # per-replica share and latency (runs tools/lbtest in the network)
-
-docker compose -f build/docker-compose.yml --profile lb-demo up -d   # add a replica with +200 ms per request
-INVENTORY_LB_STRATEGY=wrr docker compose -f build/docker-compose.yml --profile lb-demo up -d   # compare with round-robin
-
-scripts/crash-replica.sh & scripts/lb-test.sh -n 100000 -c 20   # crash a replica mid-load; watch retries + restart
+cd services/api-gateway     && go test -race -count=1 ./...   # rate limiter: burst, refill, shared-across-replicas, ClientIP
+cd services/inventory-service && go test -race -count=1 ./... # zero double-booking under concurrency
+go test -race -count=1 -v -run TestSharedAcrossReplicas ./internal/middleware/   # one test, verbose
 ```
+- `-race` turns on Go's data-race detector (important for concurrent code).
+- `-count=1` turns off the test result cache, so tests really run again.
+
+### 5.6 System tests (stack running)
+
+```bash
+# Rate limit: 60 concurrent requests from one IP; expect ~20-25 × 202, the rest 429,
+# spread across several X-Gateway-Instance values
+scripts/ratelimit-test.sh 60 $PORT
+
+# Load balancing: per-replica share and latency (runs tools/lbtest inside the
+# Docker network against Traefik directly, bypassing the gateway's rate limit)
+scripts/seed-stock.sh evt-1 1000000
+scripts/lb-test.sh -n 600 -c 30
+
+# Slow replica: P2C vs round-robin
+docker compose -f build/docker-compose.yml --profile lb-demo up -d                              # P2C (default)
+INVENTORY_LB_STRATEGY=wrr docker compose -f build/docker-compose.yml --profile lb-demo up -d    # round-robin
+scripts/lb-test.sh -n 600 -c 30
+docker compose -f build/docker-compose.yml --profile lb-demo rm -sf inventory-slow             # remove it again
+
+# Self-healing + retries: crash a replica while under load
+(sleep 4; scripts/crash-replica.sh) & scripts/lb-test.sh -n 100000 -c 20
+docker inspect -f '{{.Name}} restarts={{.RestartCount}}' $(docker compose -f build/docker-compose.yml ps -q inventory-service)
+
+# Rate-limiter outage: pause Redis; /healthz stays fast, API requests fail open (logged)
+docker pause flashsale-redis; curl -s -w '%{http_code} %{time_total}s\n' -o /dev/null localhost:$PORT/healthz; docker unpause flashsale-redis
+```
+
+### 5.7 Troubleshooting
+
+| Symptom | Cause / fix |
+| :--- | :--- |
+| `Bind for 0.0.0.0:8080 failed: port is already allocated` | Another app uses 8080. Use `GATEWAY_HOST_PORT=8088`. |
+| `410 Gone` on every request | No stock loaded. Run `scripts/seed-stock.sh`. |
+| Everything is `429` | You used up the burst. Wait 2 s or raise `RATE_LIMIT_BURST`. |
+| `502` from Traefik | No healthy replica: `docker compose ps`, then check the dashboard. |
+| `no space left on device` during build | Free disk space; `docker system df` shows Docker's usage. |
+| `connect: cannot assign requested address` in a Go client | Connections aren't reused: drain response bodies and raise `MaxIdleConnsPerHost`. |
 
 ---
 

@@ -7,12 +7,13 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/blacac3/flash-sale/services/api-gateway/internal/middleware"
 	"github.com/go-chi/chi/v5"
 	chiMiddleware "github.com/go-chi/chi/v5/middleware"
-	"golang.org/x/time/rate"
+	"github.com/redis/go-redis/v9"
 )
 
 func main() {
@@ -43,24 +44,47 @@ func main() {
 
 	r := chi.NewRouter()
 
+	// Tag responses with this gateway replica's ID (the container hostname),
+	// so you can see the gateway tier being load-balanced too.
+	instanceID, _ := os.Hostname()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Gateway-Instance", instanceID)
+			next.ServeHTTP(w, r)
+		})
+	})
+
 	// Global HTTP Middlewares
 	r.Use(chiMiddleware.RequestID)
 	r.Use(chiMiddleware.Logger)
 	r.Use(chiMiddleware.Recoverer)
 	r.Use(chiMiddleware.Timeout(5 * time.Second))
 
-	// Perimeter Rate Limiter: 10 req/sec, burst allowance 20
-	ipLimiter := middleware.NewIPRateLimiter(rate.Limit(10), 20)
-	r.Use(middleware.RateLimitMiddleware(ipLimiter))
+	// Perimeter Rate Limiter: token bucket per client IP, stored in Redis so
+	// every gateway replica shares the same budget. Defaults: 10 req/s, burst 20.
+	redisClient := redis.NewClient(&redis.Options{
+		Addr: getEnv("REDIS_ADDR", "localhost:6379"),
+		// go-redis ignores context deadlines unless this is set, and would
+		// fall back to its own multi-second socket timeouts. The limiter
+		// passes a 50ms context, so this makes a slow Redis fail fast.
+		ContextTimeoutEnabled: true,
+	})
+	limiter := middleware.NewRedisRateLimiter(redisClient,
+		getEnvFloat("RATE_LIMIT_RPS", 10), int(getEnvFloat("RATE_LIMIT_BURST", 20)))
+	// Only trust X-Forwarded-For when a proxy we control (Traefik) sits in front.
+	trustProxy := getEnv("TRUST_PROXY_HEADERS", "false") == "true"
 
-	// Health Check
+	// Health Check: registered OUTSIDE the rate limiter. Health checks must not
+	// depend on Redis, or a Redis hiccup would make Traefik mark every gateway
+	// unhealthy and take the whole API offline.
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"gateway operational"}`))
 	})
 
-	// Protected Reverse-Proxy Endpoints
+	// Rate-limited, JWT-protected Reverse-Proxy Endpoints
 	r.Group(func(r chi.Router) {
+		r.Use(middleware.RateLimitMiddleware(limiter, trustProxy))
 		r.Use(middleware.JWTAuth(jwtSecret))
 
 		r.HandleFunc("/api/v1/tickets/*", func(w http.ResponseWriter, r *http.Request) {
@@ -77,6 +101,15 @@ func main() {
 	if err := http.ListenAndServe(fmt.Sprintf(":%s", port), r); err != nil {
 		slog.Error("Gateway failed to start", "error", err)
 	}
+}
+
+func getEnvFloat(key string, fallback float64) float64 {
+	if val, ok := os.LookupEnv(key); ok {
+		if f, err := strconv.ParseFloat(val, 64); err == nil {
+			return f
+		}
+	}
+	return fallback
 }
 
 func getEnv(key, fallback string) string {
