@@ -1,0 +1,10 @@
+# Loads every dashboard JSON file in /var/lib/grafana/dashboards
+# (build/monitoring/grafana/dashboards on your machine).
+apiVersion: 1
+providers:
+  - name: flash-sale
+    folder: Flash Sale
+    type: file
+    allowUiUpdates: true       # you can edit in the UI; to keep changes, export the JSON into the folder
+    options:
+      path: /var/lib/grafana/dashboards

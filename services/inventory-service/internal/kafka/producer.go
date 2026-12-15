@@ -7,7 +7,19 @@ import (
 	"log/slog"
 
 	"github.com/blacac3/flash-sale/pkg/events"
+	"github.com/blacac3/flash-sale/pkg/metrics"
 	"github.com/segmentio/kafka-go"
+)
+
+// kafkaMessages counts messages Kafka actually confirmed (or rejected).
+// The writer is asynchronous: WriteMessages only queues the message and
+// returns nil straight away, so its error says nothing about delivery. The
+// real outcome arrives later in the Completion callback, which feeds this.
+var kafkaMessages = metrics.NewCounterVec(
+	"inventory_kafka_messages_total",
+	"Messages sent to Kafka by result: delivered or failed.",
+	[]string{"result"},
+	[]string{"delivered"}, []string{"failed"},
 )
 
 type EventProducer interface {
@@ -26,6 +38,14 @@ func NewKafkaProducer(brokers []string, topic string) *KafkaProducer {
 		Balancer:               &kafka.Hash{}, // Routes by Message Key (EventID) for partition ordering
 		AllowAutoTopicCreation: true,
 		Async:                  true, // Non-blocking write buffer for high throughput
+		Completion: func(messages []kafka.Message, err error) {
+			if err != nil {
+				kafkaMessages.WithLabelValues("failed").Add(float64(len(messages)))
+				slog.Error("kafka delivery failed", "messages", len(messages), "error", err)
+				return
+			}
+			kafkaMessages.WithLabelValues("delivered").Add(float64(len(messages)))
+		},
 	}
 
 	return &KafkaProducer{writer: writer}

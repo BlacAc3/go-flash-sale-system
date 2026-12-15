@@ -1,0 +1,12 @@
+# Tells Grafana where Prometheus is. Loaded on startup ("provisioning"),
+# so there's nothing to click through in the UI.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus            # dashboards refer to the data source by this id
+    type: prometheus
+    access: proxy              # Grafana's server queries Prometheus, not your browser
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 5s         # matches scrape_interval; used by $__rate_interval

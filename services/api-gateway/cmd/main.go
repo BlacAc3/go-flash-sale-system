@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/blacac3/flash-sale/pkg/metrics"
 	"github.com/blacac3/flash-sale/services/api-gateway/internal/middleware"
 	"github.com/go-chi/chi/v5"
 	chiMiddleware "github.com/go-chi/chi/v5/middleware"
@@ -84,6 +85,9 @@ func main() {
 
 	// Rate-limited, JWT-protected Reverse-Proxy Endpoints
 	r.Group(func(r chi.Router) {
+		// Metrics first, so they also count requests the limiter (429) or the
+		// JWT check (401) reject: those are exactly what you want to see.
+		r.Use(metrics.Instrument("tickets"))
 		r.Use(middleware.RateLimitMiddleware(limiter, trustProxy))
 		r.Use(middleware.JWTAuth(jwtSecret))
 
@@ -94,6 +98,10 @@ func main() {
 			proxy.ServeHTTP(w, r)
 		})
 	})
+
+	// /metrics on its own port: the public Traefik router sends every path on
+	// port 8080 to the gateway, so serving it there would publish it.
+	metrics.Serve(":" + getEnv("METRICS_PORT", "9091"))
 
 	port := getEnv("PORT", "8080")
 	slog.Info("API Gateway online", "port", port, "inventory_target", inventoryURL)

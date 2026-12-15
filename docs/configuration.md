@@ -9,6 +9,7 @@ Everything you can change, in one place. All of it is set in `build/docker-compo
 - [API Gateway settings](#api-gateway-settings)
 - [Inventory Service settings](#inventory-service-settings)
 - [Redis keys](#redis-keys)
+- [Monitoring](#monitoring)
 - [Scripts](#scripts)
 - [HTTP headers](#http-headers)
 
@@ -21,6 +22,8 @@ Everything you can change, in one place. All of it is set in `build/docker-compo
 | `8080` (`GATEWAY_HOST_PORT`) | Traefik `public` :8000 → gateways | **The API.** The only way in. |
 | `8090` | Traefik :8080 | Traefik dashboard: http://localhost:8090/dashboard/ |
 | `8082` | Kafka UI | http://localhost:8082 |
+| `127.0.0.1:3000` | Grafana | http://localhost:3000 (this machine only) |
+| `127.0.0.1:9090` | Prometheus | http://localhost:9090 (this machine only) |
 | `6379` | Redis | For `redis-cli` and unit tests |
 | `29092` | Kafka | For Kafka clients running on your machine |
 
@@ -32,8 +35,11 @@ Inside the Docker network only (not reachable from your machine):
 | `api-gateway:8080` | Each gateway replica |
 | `inventory-service:8081` | Each inventory replica |
 | `kafka:9092` | Kafka, for containers |
+| `api-gateway:9091`, `inventory-service:9091` | `/metrics` of each replica (`METRICS_PORT`). Not routed by Traefik. |
+| `traefik:8080/metrics` | Traefik's metrics |
+| `redis-exporter:9121` | Redis metrics |
 
-> ⚠️ These ports are published on all network interfaces (`0.0.0.0`), and the dashboards, Redis and Kafka have no password. On a shared network, other people can reach them. To keep them private to your machine, prefix them with `127.0.0.1:` in the compose file, e.g. `"127.0.0.1:8090:8080"`.
+> ⚠️ Most of these ports are published on all network interfaces (`0.0.0.0`), and the dashboards, Redis and Kafka have no password. On a shared network, other people can reach them. To keep them private to your machine, prefix them with `127.0.0.1:` in the compose file, e.g. `"127.0.0.1:8090:8080"`.
 
 ## Compose variables
 
@@ -55,6 +61,7 @@ Set them in your shell or in `build/.env` (not committed).
 | `RATE_LIMIT_RPS` | `10` | Tokens added per second |
 | `RATE_LIMIT_BURST` | `20` | Bucket size |
 | `TRUST_PROXY_HEADERS` | `true` | Take the client IP from `X-Forwarded-For` (only safe behind Traefik) |
+| `METRICS_PORT` | `9091` | Port of the internal `/metrics` endpoint |
 
 Replicas: `deploy.replicas: 3`.
 
@@ -67,6 +74,7 @@ Replicas: `deploy.replicas: 3`.
 | `KAFKA_BROKERS` | `kafka:9092` | Kafka address |
 | `KAFKA_TOPIC` | `ticket.reserved` | Topic for reservation events |
 | `CHAOS_ENABLED` | `true` | Enables `POST /debug/crash`. **Never enable in production.** |
+| `METRICS_PORT` | `9091` | Port of the internal `/metrics` endpoint |
 | `ARTIFICIAL_DELAY_MS` | `0` (`200` on `inventory-slow`) | Adds a delay to every reservation, for load-balancing demos |
 
 Replicas: `deploy.replicas: 3`. Reservations are held for 10 minutes (set in `inventory_handler.go`).
@@ -78,6 +86,17 @@ Replicas: `deploy.replicas: 3`. Reservations are held for 10 minutes (set in `in
 | `ticket:<event>:stock` | string (number) | `seed-stock.sh`, inventory | Tickets left |
 | `ticket:<event>:lock:<user>` | string, 10-min expiry | inventory | This user's order id: one reservation per user |
 | `ratelimit:ip:<ip>` | hash `{tokens, ts}`, ~3 s expiry | gateway | That client's token bucket |
+
+## Monitoring
+
+| File | What |
+| :--- | :--- |
+| `build/monitoring/prometheus/prometheus.yml` | What Prometheus scrapes, and how often (5 s) |
+| `build/monitoring/grafana/provisioning/datasources/prometheus.yml` | Connects Grafana to Prometheus |
+| `build/monitoring/grafana/provisioning/dashboards/dashboards.yml` | Tells Grafana to load the dashboard folder |
+| `build/monitoring/grafana/dashboards/flash-sale.json` | The Flash Sale dashboard |
+
+Prometheus keeps 2 days of data in the `prometheus-data` volume. `docker compose down -v` deletes it.
 
 ## Scripts
 

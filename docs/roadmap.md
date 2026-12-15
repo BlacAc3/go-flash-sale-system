@@ -13,6 +13,7 @@ Where the project is and where it's going. The full original plan, including why
 | 3. API gateway | JWT check, reverse proxy, rate limiting | [Architecture](architecture.md) |
 | 4. Load balancing | Traefik, 3 inventory replicas, P2C, health checks, retries, self-healing, load tester | [Load balancing](load-balancing.md) |
 | 5. Scaled gateway | Rate limiter moved to Redis, 3 gateway replicas behind Traefik's public entrypoint | [Rate limiting](rate-limiting.md) |
+| 6. Metrics and dashboards | Prometheus metrics in every service (`pkg/metrics`), Traefik and Redis metrics, provisioned Grafana dashboard | [Observability](observability.md) |
 
 ## Next ⏳
 
@@ -29,9 +30,10 @@ Run the same services on a local Kubernetes cluster ([kind](https://kind.sigs.k8
 ### Canary releases (learning step 3)
 Send e.g. 10% of traffic to a new version and 90% to the old one, compare error rates, then shift gradually. Traefik weighted services first, then Kubernetes tools such as Argo Rollouts.
 
-### Observability (learning step 4)
-- **Prometheus** metrics from each service: requests, latency (p95/p99), tickets left, Kafka consumer lag
-- **Grafana** dashboards
+### Observability, part 2 (learning step 4)
+Metrics and dashboards are done ([Observability](observability.md)). Still to do:
+- **Alerts**: Prometheus rules such as "5xx above 1% for 2 minutes" or "fewer than 2 healthy replicas"
+- Kafka consumer lag, once there are consumers
 - Structured logs with request IDs that follow a request across services
 - Tracing with OpenTelemetry
 

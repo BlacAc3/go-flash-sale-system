@@ -1,0 +1,43 @@
+# Prometheus configuration: WHAT to collect and HOW OFTEN.
+#
+# Prometheus "pulls": every scrape_interval it sends GET /metrics to each
+# target and stores the numbers it gets back, stamped with the time.
+# Every target is also given an `up` metric: 1 if the scrape worked, 0 if not.
+
+global:
+  scrape_interval: 5s       # short, so graphs react quickly during experiments
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Our Go services run as several replicas with no fixed addresses.
+  # dns_sd_configs asks Docker's DNS for the service name; Docker answers with
+  # the IP of EVERY replica, so Prometheus scrapes each one separately and
+  # notices new or removed replicas within refresh_interval.
+  - job_name: api-gateway
+    dns_sd_configs:
+      - names: [api-gateway]
+        type: A
+        port: 9091
+        refresh_interval: 5s
+
+  - job_name: inventory-service
+    dns_sd_configs:
+      - names: [inventory-service, inventory-slow]   # inventory-slow only exists with --profile lb-demo
+        type: A
+        port: 9091
+        refresh_interval: 5s
+
+  # Traefik: request counts, status codes and latency per service, and
+  # whether each replica passes its health check.
+  - job_name: traefik
+    static_configs:
+      - targets: ["traefik:8080"]
+
+  # Redis, via the exporter (Redis doesn't speak Prometheus itself).
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

@@ -122,8 +122,12 @@ Open these in your browser:
 | :--- | :--- | :--- |
 | **Traefik** | http://localhost:8090/dashboard/ (keep the final `/`) | **HTTP → Services → `inventory@docker`**: every replica, its health, and the strategy (`p2c`). Same for `gateway@docker`. |
 | **Kafka UI** | http://localhost:8082 | **Topics → `ticket.reserved` → Messages**: one event per ticket sold. |
+| **Grafana** | http://localhost:3000 | Opens on the **Flash Sale** dashboard: requests/s per replica, latency, tickets left, replica health. No login. |
+| **Prometheus** | http://localhost:9090 | **Status → Targets**: every replica being scraped. **Graph**: try your own queries. |
 
-Tip: keep the Traefik inventory service page open and run `scripts/crash-replica.sh`. One replica disappears, then comes back a few seconds later.
+Tip: keep the Traefik inventory service page open and run `scripts/crash-replica.sh`. One replica disappears, then comes back a few seconds later. In Grafana, the **Replica health** panel dips to 0 for that replica at the same time.
+
+What each Grafana panel means, and how it's built: [Observability](observability.md).
 
 ### Logs
 

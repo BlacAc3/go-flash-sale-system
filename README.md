@@ -71,9 +71,10 @@ Read them in this order if you're new:
 | [**Architecture**](docs/architecture.md) | Every component, the path of a request, how double-booking is prevented |
 | [**Load balancing**](docs/load-balancing.md) | How Traefik spreads traffic, Power of Two Choices, health checks, retries, self-healing |
 | [**Rate limiting**](docs/rate-limiting.md) | The token bucket, why it lives in Redis, and the code line by line |
+| [**Observability**](docs/observability.md) | Prometheus and Grafana: requests per replica, latency, tickets left, health |
 | [**Testing**](docs/testing.md) | Unit tests, load tests, chaos tests, and the measured results |
 | [**Configuration**](docs/configuration.md) | Every environment variable, port and script |
-| [**Roadmap**](docs/roadmap.md) | What's built, what's next (Kafka consumers, payments, Kubernetes, monitoring) |
+| [**Roadmap**](docs/roadmap.md) | What's built, what's next (Kafka consumers, payments, Kubernetes, tracing) |
 
 Background reading:
 - [Walkthrough: phases 1–3](docs/walkthrough-phase-1-3.md): how the inventory service and its Redis script were first built
@@ -87,7 +88,9 @@ flash-sale-system/
 ├── services/
 │   ├── api-gateway/               # login check, rate limit, forwards requests
 │   └── inventory-service/         # reserves tickets in Redis, publishes Kafka events
+├── build/monitoring/              # Prometheus config, Grafana data source and dashboard
 ├── pkg/events/                    # event formats shared between services
+├── pkg/metrics/                   # shared Prometheus metrics for every service
 ├── tools/lbtest/                  # load-testing tool (Go)
 ├── scripts/                       # helpers: seed stock, make tokens, run tests, crash a replica
 ├── docs/                          # the documentation linked above
@@ -103,4 +106,5 @@ flash-sale-system/
 | Kafka `ticket.reserved` events | ✅ | [Architecture](docs/architecture.md) |
 | Several replicas behind Traefik (load balancing, health checks, retries) | ✅ | [Load balancing](docs/load-balancing.md) |
 | Shared rate limit across gateway replicas (Redis) | ✅ | [Rate limiting](docs/rate-limiting.md) |
-| Kubernetes, payment service, notifications, monitoring | ⏳ | [Roadmap](docs/roadmap.md) |
+| Metrics and dashboards (Prometheus + Grafana) | ✅ | [Observability](docs/observability.md) |
+| Kubernetes, payment service, notifications, tracing | ⏳ | [Roadmap](docs/roadmap.md) |

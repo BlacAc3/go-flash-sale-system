@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blacac3/flash-sale/pkg/metrics"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -70,6 +71,15 @@ func (l *RedisRateLimiter) Allow(ctx context.Context, key string) (Decision, err
 	}, nil
 }
 
+// rateLimitDecisions counts what the limiter decided for each request:
+// allowed, denied (429) or error (Redis unavailable, request let through).
+var rateLimitDecisions = metrics.NewCounterVec(
+	"gateway_rate_limit_decisions_total",
+	"Rate limiter decisions: allowed, denied, or error (Redis unavailable, failed open).",
+	[]string{"result"},
+	[]string{"allowed"}, []string{"denied"}, []string{"error"},
+)
+
 // RateLimitMiddleware limits each client IP using the shared Redis bucket.
 //
 // trustProxy must be true only when the gateway sits behind a proxy that sets
@@ -91,6 +101,7 @@ func RateLimitMiddleware(limiter *RedisRateLimiter, trustProxy bool) func(http.H
 			cancel()
 
 			if err != nil {
+				rateLimitDecisions.WithLabelValues("error").Inc()
 				slog.Warn("rate limiter unavailable, failing open", "error", err, "ip", ip)
 				next.ServeHTTP(w, r)
 				return
@@ -100,6 +111,7 @@ func RateLimitMiddleware(limiter *RedisRateLimiter, trustProxy bool) func(http.H
 			w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(decision.Remaining))
 
 			if !decision.Allowed {
+				rateLimitDecisions.WithLabelValues("denied").Inc()
 				// Retry-After is in whole seconds; round up so clients never retry too early.
 				w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(decision.RetryAfter.Seconds()))))
 				w.Header().Set("Content-Type", "application/json")
@@ -108,6 +120,7 @@ func RateLimitMiddleware(limiter *RedisRateLimiter, trustProxy bool) func(http.H
 				return
 			}
 
+			rateLimitDecisions.WithLabelValues("allowed").Inc()
 			next.ServeHTTP(w, r)
 		})
 	}

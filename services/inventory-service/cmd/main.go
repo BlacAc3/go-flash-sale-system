@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blacac3/flash-sale/pkg/metrics"
 	"github.com/blacac3/flash-sale/services/inventory-service/internal/handler"
 	"github.com/blacac3/flash-sale/services/inventory-service/internal/kafka"
 	"github.com/blacac3/flash-sale/services/inventory-service/internal/repository"
@@ -40,7 +41,11 @@ func main() {
 	// overloaded host). Used to demo how the load balancer strategy reacts.
 	// 0 (default) disables it. Never set it in production.
 	delay := time.Duration(getEnvInt("ARTIFICIAL_DELAY_MS", 0)) * time.Millisecond
-	mux.Handle("/api/v1/tickets/reserve", withDelay(delay, http.HandlerFunc(invHandler.ReserveTicket)))
+	// metrics.Instrument records request count, latency and in-flight
+	// requests under route="reserve". It wraps withDelay so the artificial
+	// delay shows up in the latency graphs, like a real slow replica would.
+	mux.Handle("/api/v1/tickets/reserve", metrics.Instrument("reserve")(
+		withDelay(delay, http.HandlerFunc(invHandler.ReserveTicket))))
 	// CHAOS_ENABLED=true exposes POST /debug/crash, which kills the process
 	// the way a real crash would (non-zero exit, no graceful shutdown). Used to
 	// test self-healing and failover. Traefik only routes /api/v1/tickets, so
@@ -55,6 +60,10 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
+
+	// Prometheus scrapes /metrics on this separate port. Traefik only routes
+	// to port 8081, so metrics are never reachable through the public API.
+	metrics.Serve(":" + getEnv("METRICS_PORT", "9091"))
 
 	// Inside Docker the hostname is the container ID, so it uniquely
 	// identifies this replica. Lets you see the load balancer at work.

@@ -2,6 +2,10 @@ networks:
   flashsale-net:
     driver: bridge
 
+volumes:
+  prometheus-data:
+  grafana-data:
+
 services:
   # ---------------------------------------------------------------------------
   # Redis - High-Throughput Memory Lock & Inventory Cache
@@ -88,6 +92,13 @@ services:
       - --api.dashboard=true
       - --api.insecure=true          # dashboard on :8080 inside the container (dev only)
       - --accesslog=true
+      # Prometheus metrics at http://traefik:8080/metrics: requests, status
+      # codes and latency per entrypoint, router and service, plus
+      # traefik_service_server_up (1/0 per replica) from the health checks.
+      - --metrics.prometheus=true
+      - --metrics.prometheus.addEntryPointsLabels=true
+      - --metrics.prometheus.addRoutersLabels=true
+      - --metrics.prometheus.addServicesLabels=true
     ports:
       - "${GATEWAY_HOST_PORT:-8080}:8000"   # public API; override if 8080 is taken: GATEWAY_HOST_PORT=8088
       - "8090:8080"                  # Traefik dashboard -> http://localhost:8090
@@ -117,6 +128,7 @@ services:
     restart: unless-stopped
     expose:
       - "8081"
+      - "9091"                       # /metrics for Prometheus (not routed by Traefik)
     labels:
       - traefik.enable=true
       - traefik.http.routers.inventory.rule=PathPrefix(`/api/v1/tickets`)
@@ -146,6 +158,7 @@ services:
       REDIS_ADDR: "redis:6379"
       KAFKA_BROKERS: "kafka:9092"
       KAFKA_TOPIC: "ticket.reserved"
+      METRICS_PORT: "9091"
       CHAOS_ENABLED: "true"          # dev only: enables POST /debug/crash
     depends_on:
       redis:
@@ -183,6 +196,7 @@ services:
     restart: unless-stopped
     expose:
       - "8080"
+      - "9091"                       # /metrics for Prometheus (not routed by Traefik)
     labels:
       - traefik.enable=true
       - traefik.http.routers.gateway.rule=PathPrefix(`/`)
@@ -208,6 +222,7 @@ services:
       RATE_LIMIT_BURST: "20"
       # Traefik sits in front and sets X-Forwarded-For to the real client IP.
       TRUST_PROXY_HEADERS: "true"
+      METRICS_PORT: "9091"
     depends_on:
       redis:
         condition: service_healthy
@@ -215,3 +230,80 @@ services:
         condition: service_started
       inventory-service:
         condition: service_started
+
+  # ===========================================================================
+  # Observability: exporters -> Prometheus (collects) -> Grafana (draws)
+  # Prometheus and Grafana are bound to 127.0.0.1: reachable only from this
+  # machine, because they have no real authentication in this dev setup.
+  # ===========================================================================
+
+  # ---------------------------------------------------------------------------
+  # Redis Exporter - turns Redis's INFO output into Prometheus metrics
+  # (memory, commands/s, clients) and exports the value of every
+  # ticket:*:stock key as redis_key_value, i.e. "tickets left".
+  # ---------------------------------------------------------------------------
+  redis-exporter:
+    image: oliver006/redis_exporter:latest
+    container_name: flashsale-redis-exporter
+    environment:
+      REDIS_ADDR: "redis://redis:6379"
+      REDIS_EXPORTER_CHECK_KEYS: "ticket:*:stock"
+    expose:
+      - "9121"
+    networks:
+      - flashsale-net
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Prometheus - every 5s it fetches (scrapes) /metrics from each target and
+  # stores the numbers as time series. Targets: build/monitoring/prometheus/
+  # UI: http://localhost:9090  (Status -> Targets shows every replica)
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: flashsale-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d   # keep 2 days: enough for experiments, small on disk
+      - --web.enable-lifecycle             # allows POST /-/reload after editing the config
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      - flashsale-net
+    depends_on:
+      - traefik
+      - redis-exporter
+
+  # ---------------------------------------------------------------------------
+  # Grafana - dashboards on top of Prometheus. The data source and the
+  # "Flash Sale" dashboard are provisioned from build/monitoring/grafana/,
+  # so they exist on first start with no clicking.
+  # UI: http://localhost:3000  (anonymous admin: dev only, localhost only)
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:latest
+    container_name: flashsale-grafana
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/flash-sale.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    networks:
+      - flashsale-net
+    depends_on:
+      - prometheus

@@ -7,9 +7,20 @@ import (
 	"time"
 
 	"github.com/blacac3/flash-sale/pkg/events"
+	"github.com/blacac3/flash-sale/pkg/metrics"
 	"github.com/blacac3/flash-sale/services/inventory-service/internal/kafka"
 	"github.com/blacac3/flash-sale/services/inventory-service/internal/repository"
 	"github.com/google/uuid"
+)
+
+// reservations counts the outcome of every reservation attempt. Unlike
+// http_requests_total (which only sees status codes), this names the
+// business result, so a dashboard can show "tickets sold per second".
+var reservations = metrics.NewCounterVec(
+	"inventory_reservations_total",
+	"Reservation attempts by result: reserved, sold_out, already_reserved, error.",
+	[]string{"result"},
+	[]string{"reserved"}, []string{"sold_out"}, []string{"already_reserved"}, []string{"error"},
 )
 
 type ReserveRequest struct {
@@ -62,19 +73,23 @@ func (h *InventoryHandler) ReserveTicket(w http.ResponseWriter, r *http.Request)
 	err := h.repo.ReserveTicket(r.Context(), req.EventID, userID, orderID, time.Duration(ttlSeconds)*time.Second)
 	if err != nil {
 		if errors.Is(err, repository.ErrSoldOut) {
+			reservations.WithLabelValues("sold_out").Inc()
 			w.WriteHeader(http.StatusGone) // 410 Gone
 			_, _ = w.Write([]byte(`{"error":"tickets sold out"}`))
 			return
 		}
 		if errors.Is(err, repository.ErrAlreadyReserved) {
+			reservations.WithLabelValues("already_reserved").Inc()
 			w.WriteHeader(http.StatusConflict) // 409 Conflict
 			_, _ = w.Write([]byte(`{"error":"active reservation already exists"}`))
 			return
 		}
 
+		reservations.WithLabelValues("error").Inc()
 		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
 		return
 	}
+	reservations.WithLabelValues("reserved").Inc()
 
 	// 2. Build CloudEvent contract from pkg/events
 	event := events.NewTicketReservedEvent(
