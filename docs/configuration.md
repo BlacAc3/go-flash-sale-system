@@ -48,6 +48,12 @@ Set them in your shell or in `build/.env` (not committed).
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
 | `GATEWAY_HOST_PORT` | `8080` | Port on your machine for the API |
+| `PLAYGROUND_HOST_PORT` | `4000` | Port on your machine for the playground (bound to 127.0.0.1 only) |
+| `TRAEFIK_DASHBOARD_HOST_PORT` | `8090` | Traefik dashboard |
+| `KAFKA_UI_HOST_PORT` | `8082` | Kafka UI |
+| `GRAFANA_HOST_PORT` / `PROMETHEUS_HOST_PORT` | `3000` / `9090` | Grafana and Prometheus (127.0.0.1 only) |
+| `REDIS_HOST_PORT` | `6379` | Redis, for tools on your machine |
+| `KAFKA_HOST_PORT` / `KAFKA_BROKER_HOST_PORT` | `29092` / `9092` | Kafka for clients on your machine (use `localhost:$KAFKA_HOST_PORT`) / the in-network listener |
 | `INVENTORY_LB_STRATEGY` | `p2c` | How Traefik picks an inventory replica: `p2c`, `wrr` (round-robin), `hrw`, `leasttime` |
 | `INVENTORY_MAX_INFLIGHT` | `200` | Traefik ceiling: most requests in flight to all inventory replicas together. Over it: `429`. See [Concurrency limiting](concurrency-limiting.md) |
 | `CONCURRENCY_LIMIT` | `67` | Per-replica limit, passed through to every inventory replica (see below) |
@@ -108,6 +114,7 @@ Run from the repository root.
 
 | Script | What it does | Usage |
 | :--- | :--- | :--- |
+| `scripts/playground.sh` | Starts everything (moving any port that another program holds to the next free one, saved in `build/.env`), waits for the playground and prints the addresses | `playground.sh` to start, `playground.sh stop` to stop |
 | `scripts/seed-stock.sh` | Sets ticket stock in Redis | `seed-stock.sh [event=evt-1] [stock=100]` |
 | `scripts/make-token.py` | Prints a signed JWT for a user | `make-token.py [user=user-1] [ttl_seconds=3600]` (uses `$JWT_SECRET` if set) |
 | `scripts/ratelimit-test.sh` | N concurrent requests through the public port; counts status codes and gateway replicas | `ratelimit-test.sh [n=60] [port=$GATEWAY_HOST_PORT or 8080]` |

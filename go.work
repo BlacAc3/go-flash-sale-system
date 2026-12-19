@@ -6,4 +6,5 @@ use (
 	./pkg/metrics
 	./services/api-gateway
 	./services/inventory-service
+	./services/playground
 )

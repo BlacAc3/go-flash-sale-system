@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Flash sale playground</title>
+<meta name="description" content="Send real requests into the flash-sale system running on your machine and watch each one travel through the load balancer, gateways, ticket counters, Redis and Kafka.">
+<meta name="theme-color" content="#0a2540">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='8' width='26' height='16' rx='3' fill='%23ffd23f'/%3E%3Ccircle cx='3' cy='16' r='3' fill='%230a2540'/%3E%3Ccircle cx='29' cy='16' r='3' fill='%230a2540'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800&family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip" href="#missions">Skip to the missions</a>
+
+<header class="top">
+  <div class="title">
+    <h1>Flash sale playground</h1>
+    <p>A real ticket sale is running on your computer. Send requests into it and watch each one travel through the system, then see who answered and why.</p>
+  </div>
+  <div class="controls">
+    <span class="live" id="live" role="status"><i></i><span>Connecting</span></span>
+    <span class="you-are">You are <b id="me">fan</b></span>
+    <form class="refill" id="refill">
+      <label for="refill-n">Tickets on the board</label>
+      <input id="refill-n" type="number" min="1" max="100000" value="100" inputmode="numeric">
+      <button class="btn ghost small" type="submit" title="Sets the stock and clears every hold, so everyone can buy again">Refill</button>
+    </form>
+  </div>
+</header>
+
+<main class="stage">
+  <section class="missions" id="missions" aria-labelledby="missions-h">
+    <h2 id="missions-h">Missions</h2>
+    <p class="lede">Six short experiments, in order. Each one shows a different part of the system doing its job.</p>
+    <ol class="mlist">
+
+      <li class="mission open" data-m="1">
+        <button class="mhead" aria-expanded="true" aria-controls="m1"><span class="num">1</span><span class="mname">Buy one ticket</span><span class="chev" aria-hidden="true"></span></button>
+        <div class="mbody" id="m1"><div><div class="inner">
+          <p>Buy a ticket as a signed-in fan. Your request goes in the front door, past a security gateway, and on to a ticket counter, which takes one ticket off the board.</p>
+          <div class="actions">
+            <button class="btn" data-act="buy">Buy one ticket</button>
+            <button class="btn ghost" data-act="notoken">Try without signing in</button>
+          </div>
+          <p class="watch"><b>Watch</b> the blue dot move left to right. A yellow ticket coming back means it worked, and the board drops by one.</p>
+        </div></div></div>
+      </li>
+
+      <li class="mission" data-m="2">
+        <button class="mhead" aria-expanded="false" aria-controls="m2"><span class="num">2</span><span class="mname">Try to buy a second ticket</span><span class="chev" aria-hidden="true"></span></button>
+        <div class="mbody" id="m2"><div><div class="inner">
+          <p>Each fan may hold one ticket. Buy again with the same account and see who says no.</p>
+          <div class="actions"><button class="btn" data-act="again">Buy again</button></div>
+          <p class="watch"><b>Watch</b> where the dot turns pink. It reaches the ticket board, which remembers who already holds a ticket.</p>
+        </div></div></div>
+      </li>
+
+      <li class="mission" data-m="3">
+        <button class="mhead" aria-expanded="false" aria-controls="m3"><span class="num">3</span><span class="mname">Open the sale to a crowd</span><span class="chev" aria-hidden="true"></span></button>
+        <div class="mbody" id="m3"><div><div class="inner">
+          <p>Let a crowd of buyers in at once. There are fewer tickets than people, so the system has to decide fairly who gets one.</p>
+          <div class="slider">
+            <label for="crowd-n">Buyers <output id="crowd-n-out">300</output></label>
+            <input id="crowd-n" type="range" min="50" max="1000" step="50" value="300">
+          </div>
+          <div class="slider">
+            <label for="crowd-c">Arriving at the same moment <output id="crowd-c-out">50</output></label>
+            <input id="crowd-c" type="range" min="10" max="200" step="10" value="50">
+          </div>
+          <div class="actions"><button class="btn" data-act="crowd">Send the crowd</button></div>
+          <p class="watch"><b>Watch</b> the counters share the work, and the board stop at exactly zero. It never goes below.</p>
+          <p class="note">The crowd uses the side door, straight to the load balancer, the same way the project's load tester does. Through the front door they would all share your one connection and hit the speed limit from mission 4.</p>
+        </div></div></div>
+      </li>
+
+      <li class="mission" data-m="4">
+        <button class="mhead" aria-expanded="false" aria-controls="m4"><span class="num">4</span><span class="mname">Click much too fast</span><span class="chev" aria-hidden="true"></span></button>
+        <div class="mbody" id="m4"><div><div class="inner">
+          <p>Send 40 requests from your browser in the same instant. The gateway gives each visitor a small allowance: a burst of <span data-lim="burst">20</span>, then <span data-lim="rps">10</span> a second.</p>
+          <div class="actions"><button class="btn" data-act="hammer">Send 40 at once</button></div>
+          <p class="watch"><b>Watch</b> about half the dots turn pink at a gateway. Those never reach a counter, so the busy part of the system is protected.</p>
+        </div></div></div>
+      </li>
+
+      <li class="mission" data-m="5">
+        <button class="mhead" aria-expanded="false" aria-controls="m5"><span class="num">5</span><span class="mname">Knock out a ticket counter</span><span class="chev" aria-hidden="true"></span></button>
+        <div class="mbody" id="m5"><div><div class="inner">
+          <p>Crash one counter on purpose. Docker starts it again by itself, and the load balancer stops sending it work until it passes a health check.</p>
+          <div class="actions">
+            <button class="btn" data-act="crash">Crash a counter</button>
+            <button class="btn ghost" data-act="crowd-small">Send 200 buyers now</button>
+          </div>
+          <p class="watch"><b>Watch</b> the counter go grey with a red lamp, and the crowd flow around it. It turns green again a few seconds later.</p>
+        </div></div></div>
+      </li>
+
+      <li class="mission" data-m="6">
+        <button class="mhead" aria-expanded="false" aria-controls="m6"><span class="num">6</span><span class="mname">Overload the system</span><span class="chev" aria-hidden="true"></span></button>
+        <div class="mbody" id="m6"><div><div class="inner">
+          <p>Send a huge crowd with far more people arriving at once than the counters can serve. The board is refilled first, so nobody is stopped by "sold out".</p>
+          <div class="slider">
+            <label for="over-c">Arriving at the same moment <output id="over-c-out">500</output></label>
+            <input id="over-c" type="range" min="100" max="800" step="50" value="500">
+          </div>
+          <div class="actions"><button class="btn" data-act="overload">Send 3,000 buyers</button></div>
+          <p class="watch"><b>Watch</b> for pink at the load balancer ("doors full", more than <span data-lim="ceiling">200</span> in progress) and at the counters ("counter busy", more than <span data-lim="per_replica">67</span> each). Saying no straight away keeps everyone else fast.</p>
+        </div></div></div>
+      </li>
+    </ol>
+  </section>
+
+  <section class="mapcol" aria-label="Live map">
+    <div class="mapbox" id="mapbox">
+      <svg id="map" role="img" aria-label="Live map of the system: you and the crowd on the left, then the front door, three gateways, the load balancer, the ticket counters, and on the right the ticket board and the receipts log."></svg>
+      <canvas id="dots" aria-hidden="true"></canvas>
+    </div>
+
+    <ul class="legend" aria-label="How to read the map">
+      <li><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5" fill="#8fd3ff"/></svg>A request on its way</li>
+      <li><svg width="20" height="14" aria-hidden="true"><rect x="1" y="2" width="18" height="10" rx="2" fill="#ffd23f"/></svg>Got a ticket</li>
+      <li><svg width="14" height="14" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8" stroke="#ff5c8a" stroke-width="2.5" stroke-linecap="round"/></svg>Turned away where it stops</li>
+      <li><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5" fill="#ff5c8a"/></svg>Lamp red: down</li>
+    </ul>
+
+    <section class="speed" aria-label="Speed">
+      <div class="sp-num"><b id="sp-rps">0</b><span>answers in the last second</span></div>
+      <div class="sp-num"><b id="sp-p50">–</b><span>typical answer time</span></div>
+      <div class="sp-num"><b id="sp-p95">–</b><span>95 in 100 answered within</span></div>
+      <figure class="sp-chart">
+        <svg id="sp-line" viewBox="0 0 300 60" preserveAspectRatio="none" role="img" aria-label="Answers each second over the last minute">
+          <line class="sp-base" x1="0" y1="59" x2="300" y2="59"/>
+          <path class="sp-area"/><path class="sp-path"/>
+          <line class="sp-cross" y1="0" y2="60" hidden/>
+        </svg>
+        <figcaption id="sp-cap">Answers each second over the last minute. Busiest second: <b id="sp-peak">0</b></figcaption>
+      </figure>
+    </section>
+
+    <div class="story" id="story" aria-live="polite">
+      <h3>Nothing sent yet</h3>
+      <p>Start with mission 1 on the left. Each request really goes through the running services. The map slows it down so you can follow it; the real trip takes a few milliseconds.</p>
+    </div>
+  </section>
+
+  <aside class="feed" aria-label="Results">
+    <section>
+      <h2>What came back</h2>
+      <p class="lede">Every answer since you opened this page, from you and anyone else using it. <button class="textlink" id="clear">Clear</button></p>
+      <ul class="tally" id="tally"></ul>
+    </section>
+    <section>
+      <h2>Receipts in Kafka</h2>
+      <p class="lede">Each ticket sold writes a receipt to the <code>ticket.reserved</code> log, so other services can send emails or take payment later.</p>
+      <ul class="receipts" id="receipts"><li class="empty" style="background:none;padding:0">No receipts yet.</li></ul>
+    </section>
+    <section>
+      <h2>Request log</h2>
+      <ul class="log" id="log"><li class="empty">Requests will appear here.</li></ul>
+    </section>
+  </aside>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
