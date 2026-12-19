@@ -1,0 +1,369 @@
+
+<div class="part" id="part1">
+<small>Part I</small>
+<h2>The big picture</h2>
+<p>What problem is this system solving, what are its parts, and what happens to one request from start to finish.</p>
+</div>
+
+<!-- ============ CHAPTER 1 ============ -->
+<section id="ch1" class="chapter">
+<header>
+<small>Chapter 1</small>
+<h2>The last-ticket problem</h2>
+<p class="oneline">A flash sale is a race: thousands of people try to take the same few items at the same moment, and the system must never hand one item to two people.</p>
+</header>
+
+<p>Picture a concert that goes on sale at 10:00. There are 600,000 seats. At 10:00:00, hundreds of thousands of phones press "Buy" within the same few seconds. For a few minutes the shop gets more traffic than it sees in a normal month. Then the tickets are gone and traffic drops back to almost nothing.</p>
+<p>That shape of traffic is called a <b>flash sale</b>, and it is hard for three separate reasons.</p>
+
+<figure>
+<div class="plate" style="--mw:600px">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Traffic over time: flat, then a tall spike at 10:00, then back to flat">
+<line class="grid" x1="60" y1="200" x2="700" y2="200"/>
+<line class="grid" x1="60" y1="40" x2="60" y2="200"/>
+<path d="M60 195 L300 192 L320 186 L332 60 L345 45 L370 52 L400 90 L430 150 L470 185 L520 192 L700 194 L700 200 L60 200Z" fill="var(--acc-soft)"/>
+<path class="lna" d="M60 195 L300 192 L320 186 L332 60 L345 45 L370 52 L400 90 L430 150 L470 185 L520 192 L700 194"/>
+<line class="lnh dash" x1="60" y1="120" x2="700" y2="120"/>
+<text x="560" y="112" class="th b">what one server can handle</text>
+<text x="332" y="225" text-anchor="middle" class="sm">10:00 sale opens</text>
+<text x="120" y="182" class="sm">a normal day</text>
+<text x="380" y="38" class="b">a month of traffic in minutes</text>
+<text x="20" y="50" class="sm" transform="rotate(-90 20 50)" text-anchor="end">requests per second</text>
+</svg>
+</div>
+<figcaption><b>Figure 1.1</b> The flash-sale traffic shape. Everything above the dashed line has to be absorbed somehow: by more servers, by turning people away politely, or by both.</figcaption>
+</figure>
+
+<h3>Problem one: the race condition</h3>
+<p>Imagine the simplest possible code for buying a ticket:</p>
+<pre><code><span class="c">// naive, and wrong under load</span>
+stock := db.Get(<span class="s">"stock"</span>)      <span class="c">// step 1: read</span>
+<span class="k">if</span> stock &gt; 0 {
+    db.Set(<span class="s">"stock"</span>, stock-1)   <span class="c">// step 2: write</span>
+    giveTicketTo(user)
+}</code></pre>
+<p>This works when one person buys at a time. It breaks when two people arrive at nearly the same instant and only one ticket is left:</p>
+
+<figure>
+<div class="plate" style="--mw:620px">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two buyers both read stock 1, both write 0, both get a ticket: one ticket sold twice">
+<text x="150" y="28" text-anchor="middle" class="ttl">Buyer A</text>
+<text x="570" y="28" text-anchor="middle" class="ttl">Buyer B</text>
+<text x="360" y="28" text-anchor="middle" class="ttl">Database: stock</text>
+<line class="ln dash" x1="150" y1="40" x2="150" y2="280"/>
+<line class="ln dash" x1="570" y1="40" x2="570" y2="280"/>
+<rect class="acc" x="310" y="40" width="100" height="240" rx="8"/>
+<text x="360" y="80" text-anchor="middle" class="b">1</text>
+<text x="360" y="232" text-anchor="middle" class="b">0</text>
+<path class="lna" d="M310 75 H156" marker-end="url(#aa)"/><text x="230" y="66" text-anchor="middle" class="sm">reads 1</text>
+<path class="lna" d="M410 110 H564" marker-end="url(#aa)"/><text x="490" y="101" text-anchor="middle" class="sm">reads 1</text>
+<text x="150" y="150" text-anchor="middle" class="sm">1 &gt; 0, buy!</text>
+<text x="570" y="150" text-anchor="middle" class="sm">1 &gt; 0, buy!</text>
+<path class="ln" d="M156 200 H304" marker-end="url(#ai)"/><text x="230" y="191" text-anchor="middle" class="sm">writes 0</text>
+<path class="ln" d="M564 225 H416" marker-end="url(#ai)"/><text x="490" y="216" text-anchor="middle" class="sm">writes 0</text>
+<rect class="hot" x="80" y="252" width="140" height="30" rx="6"/><text x="150" y="272" text-anchor="middle" class="th b">gets a ticket</text>
+<rect class="hot" x="500" y="252" width="140" height="30" rx="6"/><text x="570" y="272" text-anchor="middle" class="th b">gets a ticket</text>
+</svg>
+</div>
+<figcaption><b>Figure 1.2</b> The read-then-write race. Both buyers read <code>1</code> before either one writes. Two tickets go out, but only one existed. This is called <b>overselling</b>.</figcaption>
+</figure>
+
+<p>The gap between "read" and "write" is tiny, maybe a millisecond. At 10 requests per second you would rarely hit it. At 10,000 requests per second you hit it constantly. Chapter 8 shows how this system closes the gap completely by making "check and take" a single step that nothing else can interrupt.</p>
+
+<div class="box sd"><b>System design link: race conditions and atomicity</b><p>A <b>race condition</b> is a bug whose result depends on the timing of things running at once. The cure is <b>atomicity</b>: making a group of steps happen as one indivisible step. Databases do it with transactions and locks. This project does it with a Redis Lua script.</p></div>
+
+<h3>Problem two: the stampede</h3>
+<p>Even if each purchase is correct, a single program on a single machine can only do so much work per second. Past that point, requests queue up, everyone waits, timeouts fire, people press "Buy" again, and the extra retries make it worse. A system has to <b>scale out</b> (run several copies) and, when even that is not enough, <b>shed load</b> (say "busy, try again in a second" quickly instead of slowly failing for everyone). Chapters 4, 6, 10 and 11 cover this.</p>
+
+<h3>Problem three: the slow follow-up work</h3>
+<p>Buying a ticket involves more than taking it from stock: payment, a confirmation email, maybe analytics. If the buyer had to wait for all of that, each request would take seconds. This system only does the urgent part (reserve the seat) while the person waits, then writes a note to an <b>event log</b> so other services can do the rest later. Chapter 9 covers this.</p>
+
+<h3>What this project builds</h3>
+<p>The repository is the core of a ticket-sale backend that tackles all three problems. It is written in Go and runs as a set of Docker containers on one machine. Its goals, measured later in the book:</p>
+<ul>
+<li><b>Never oversell.</b> In an 800,000-request test against 600,000 tickets, exactly 600,000 succeeded and 200,000 were told "sold out".</li>
+<li><b>Stay fast under load.</b> About 8,000 to 9,500 requests per second on a laptop, with 95% of requests answered within single-digit milliseconds at moderate load.</li>
+<li><b>Survive failures.</b> Kill a server in the middle of a load test and almost nobody notices.</li>
+<li><b>Be observable.</b> Every part reports numbers to a dashboard so you can see what is happening.</li>
+</ul>
+<div class="box idea"><b>In plain words</b><p>Think of a bakery with one last cake and a crowd at the door. You need a single cashier who takes the cake off the shelf and hands it over in one motion (atomicity), several doors and staff so the crowd moves (scaling), a bouncer who tells people "full, come back in a minute" (load shedding), and a notepad where the cashier writes "cake sold to Sam" so the kitchen can deal with the box and ribbon later (events).</p></div>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory.go</b><span class="ln">L19–42</span></span><span class="d">The Lua script that makes "check and take" one atomic step, which is the real fix for the race in Figure 1.2.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory_test.go</b><span class="ln">L15</span></span><span class="d"><code>TestConcurrentReservations_ZeroDoubleBooking</code>: 100 goroutines race for 10 tickets and exactly 10 win.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">tools</span>/<wbr><span class="nw">lbtest</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L37–171</span></span><span class="d">The load tester behind the "800,000 requests, 0 oversold" number.</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 2 ============ -->
+<section id="ch2" class="chapter">
+<header>
+<small>Chapter 2</small>
+<h2>The system on one page</h2>
+<p class="oneline">The system is a pipeline of small, single-purpose parts: a doorman, a set of checkers, a set of sellers, a shared stock counter and an event log, plus tools that watch them all.</p>
+</header>
+
+<p>Here is every container the project runs, grouped by what it does. Solid arrows carry a real purchase. Dashed arrows are monitoring.</p>
+
+<figure class="wide">
+<div class="plate" style="--mw:860px">
+<svg class="dg" viewBox="0 0 1000 560" role="img" aria-label="Full architecture diagram">
+<!-- zones -->
+<rect class="zone" x="150" y="20" width="830" height="360" rx="14"/>
+<text x="170" y="44" class="sm b">Request path, inside the flashsale-net Docker network</text>
+<rect class="zone" x="150" y="400" width="830" height="140" rx="14"/>
+<text x="170" y="424" class="sm b">Watching and tooling</text>
+
+<!-- client -->
+<rect class="acc" x="14" y="170" width="110" height="64" rx="10"/>
+<text x="69" y="198" text-anchor="middle" class="b">Client</text>
+<text x="69" y="218" text-anchor="middle" class="sm">:8080</text>
+
+<!-- traefik -->
+<rect class="acc" x="180" y="70" width="140" height="290" rx="12"/>
+<text x="250" y="98" text-anchor="middle" class="ttl">Traefik</text>
+<text x="250" y="118" text-anchor="middle" class="sm">one container,</text>
+<text x="250" y="136" text-anchor="middle" class="sm">two entrypoints</text>
+<rect class="box" x="195" y="160" width="110" height="56" rx="8"/>
+<text x="250" y="184" text-anchor="middle" class="b">public</text>
+<text x="250" y="204" text-anchor="middle" class="sm mono">:8000</text>
+<rect class="box" x="195" y="260" width="110" height="56" rx="8"/>
+<text x="250" y="284" text-anchor="middle" class="b">web</text>
+<text x="250" y="304" text-anchor="middle" class="sm mono">:80</text>
+
+<!-- gateways -->
+<g>
+<rect class="box" x="380" y="70" width="170" height="48" rx="8"/><text x="465" y="99" text-anchor="middle">api-gateway</text>
+<rect class="box" x="380" y="128" width="170" height="48" rx="8"/><text x="465" y="157" text-anchor="middle">api-gateway</text>
+<rect class="box" x="380" y="186" width="170" height="48" rx="8"/><text x="465" y="215" text-anchor="middle">api-gateway</text>
+</g>
+<text x="465" y="252" text-anchor="middle" class="sm">3 replicas · rate limit, JWT</text>
+
+<!-- inventory -->
+<g>
+<rect class="box" x="600" y="70" width="170" height="48" rx="8"/><text x="685" y="99" text-anchor="middle">inventory-service</text>
+<rect class="box" x="600" y="128" width="170" height="48" rx="8"/><text x="685" y="157" text-anchor="middle">inventory-service</text>
+<rect class="box" x="600" y="186" width="170" height="48" rx="8"/><text x="685" y="215" text-anchor="middle">inventory-service</text>
+</g>
+<text x="685" y="252" text-anchor="middle" class="sm">3 replicas · reserve tickets</text>
+<rect class="box dash" x="600" y="280" width="170" height="44" rx="8" style="stroke-dasharray:5 4"/><text x="685" y="307" text-anchor="middle" class="sm">inventory-slow (demo)</text>
+
+<!-- redis kafka -->
+<g transform="translate(830,72)">
+<path class="hot" d="M0 12 a60 12 0 0 0 120 0 v58 a60 12 0 0 1 -120 0z"/>
+<ellipse class="hot" cx="60" cy="12" rx="60" ry="12"/>
+<text x="60" y="52" text-anchor="middle" class="b">Redis</text>
+<text x="60" y="72" text-anchor="middle" class="sm">stock, locks,</text>
+<text x="60" y="90" text-anchor="middle" class="sm">rate buckets</text>
+</g>
+<rect class="acc" x="830" y="200" width="120" height="64" rx="10"/>
+<text x="890" y="228" text-anchor="middle" class="b">Kafka</text>
+<text x="890" y="248" text-anchor="middle" class="sm">ticket.reserved</text>
+
+<!-- request arrows -->
+<path class="lna" d="M124 202 H193" marker-end="url(#aa)"/>
+<path class="lna" d="M305 180 L378 98" marker-end="url(#aa)"/>
+<path class="lna" d="M305 188 L378 152" marker-end="url(#aa)"/>
+<path class="lna" d="M305 196 L378 208" marker-end="url(#aa)"/>
+<path class="lna" d="M465 234 C465 290 380 290 307 288" marker-end="url(#aa)"/>
+<path class="lna" d="M305 276 C450 230 520 120 598 98" marker-end="url(#aa)"/>
+<path class="lna" d="M305 284 C450 250 540 170 598 152" marker-end="url(#aa)"/>
+<path class="lna" d="M305 292 C460 280 560 220 598 210" marker-end="url(#aa)"/>
+<path class="lnh" d="M770 120 L828 110" marker-end="url(#ah)"/>
+<path class="lna" d="M770 210 L828 228" marker-end="url(#aa)"/>
+<text x="465" y="290" class="sm" text-anchor="middle">back through Traefik</text>
+
+<!-- monitoring -->
+<rect class="okf" x="180" y="445" width="140" height="70" rx="10"/><text x="250" y="474" text-anchor="middle" class="b">Prometheus</text><text x="250" y="494" text-anchor="middle" class="sm mono">127.0.0.1:9090</text>
+<rect class="okf" x="360" y="445" width="140" height="70" rx="10"/><text x="430" y="474" text-anchor="middle" class="b">Grafana</text><text x="430" y="494" text-anchor="middle" class="sm mono">127.0.0.1:3000</text>
+<rect class="box" x="540" y="445" width="140" height="70" rx="10"/><text x="610" y="474" text-anchor="middle" class="b">redis-exporter</text><text x="610" y="494" text-anchor="middle" class="sm mono">:9121</text>
+<rect class="box" x="720" y="445" width="110" height="70" rx="10"/><text x="775" y="474" text-anchor="middle" class="b">Kafka UI</text><text x="775" y="494" text-anchor="middle" class="sm mono">:8082</text>
+<rect class="box" x="850" y="445" width="110" height="70" rx="10"/><text x="905" y="474" text-anchor="middle" class="b">Traefik UI</text><text x="905" y="494" text-anchor="middle" class="sm mono">:8090</text>
+<path class="lnok" d="M360 480 H322" marker-end="url(#ao)"/>
+<path class="lnok dash" d="M250 445 V362" marker-end="url(#ao)"/>
+<path class="lnok dash" d="M300 445 C380 380 440 300 465 258" marker-end="url(#ao)"/>
+<path class="lnok dash" d="M310 450 C480 380 640 330 685 328" marker-end="url(#ao)"/>
+<path class="lnok dash" d="M610 445 C700 380 820 300 868 164" marker-end="url(#ao)"/>
+<text x="330" y="438" class="sm">scrapes /metrics every 5s</text>
+</svg>
+</div>
+<figcaption><b>Figure 2.1</b> The whole system. Traefik appears once, but it has two doors: <code>public</code> faces you, <code>web</code> is internal. Gateways never call the inventory replicas directly; they go back through Traefik so that Traefik can balance, retry and cap that traffic too.</figcaption>
+</figure>
+
+<h3>Meet the cast</h3>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Part</th><th>Copies</th><th>Job in one line</th><th>Concept it teaches</th></tr></thead>
+<tbody>
+<tr><td data-l="Part"><b>Traefik</b></td><td data-l="Copies">1</td><td data-l="Job">Front door. Receives every request and chooses which copy of a service gets it.</td><td data-l="Concept">Reverse proxy, load balancing, service discovery, health checks</td></tr>
+<tr><td data-l="Part"><b>api-gateway</b></td><td data-l="Copies">3</td><td data-l="Job">Checks who you are and whether you are asking too often, then forwards you on.</td><td data-l="Concept">API gateway, authentication, rate limiting, middleware</td></tr>
+<tr><td data-l="Part"><b>inventory-service</b></td><td data-l="Copies">3</td><td data-l="Job">Reserves a ticket for you, if any are left, and records that it did.</td><td data-l="Concept">Stateless services, atomic operations, idempotency</td></tr>
+<tr><td data-l="Part"><b>Redis</b></td><td data-l="Copies">1</td><td data-l="Job">In-memory store holding the stock counter, per-user locks and rate-limit buckets.</td><td data-l="Concept">Shared state, atomic scripts, TTLs</td></tr>
+<tr><td data-l="Part"><b>Kafka</b></td><td data-l="Copies">1</td><td data-l="Job">Durable log of "ticket reserved" events for other services to read later.</td><td data-l="Concept">Event-driven design, async messaging, partitioning</td></tr>
+<tr><td data-l="Part"><b>Prometheus + Grafana</b></td><td data-l="Copies">1 each</td><td data-l="Job">Collect numbers from every part and draw them as graphs.</td><td data-l="Concept">Observability, metrics, pull-based monitoring</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>Why split it into pieces at all?</h3>
+<p>You could write all of this as one program. Splitting it lets each part grow or fail on its own. If checking tokens becomes the bottleneck, you add more gateways without touching inventory. If an inventory copy crashes, the gateways keep answering. This style is called <b>microservices</b>: small services that each do one job and talk over the network.</p>
+<div class="box warn"><b>Watch out: the cost of splitting</b><p>Every network hop adds latency and a new way to fail. A request here crosses Traefik twice and makes two extra network calls (gateway → Traefik → inventory). Microservices trade simplicity for independent scaling. For a flash sale, where the pressure is extreme and uneven, the trade is worth it. For a small internal tool, it usually is not.</p></div>
+
+<h3>Where the state lives</h3>
+<p>The single most important design choice is visible in Figure 2.1: <b>the Go services keep nothing important in memory</b>. Stock, locks and rate-limit counters all live in Redis. That is what lets three copies of each service act as one. Any copy can serve any request because they all look at the same Redis. This is called a <b>stateless service</b> with <b>externalised state</b>, and Chapter 11 returns to it.</p>
+
+<h3>The repository layout</h3>
+<pre><code>flash-sale-system/
+├── services/
+│   ├── api-gateway/              <span class="c"># Go: rate limit, JWT, reverse proxy</span>
+│   │   ├── cmd/main.go
+│   │   └── internal/middleware/  <span class="c"># jwt.go, rate_limiter.go, token_bucket.lua</span>
+│   └── inventory-service/        <span class="c"># Go: reserve tickets</span>
+│       ├── cmd/main.go
+│       └── internal/             <span class="c"># handler/, repository/ (Redis), kafka/</span>
+├── pkg/                          <span class="c"># shared Go modules</span>
+│   ├── events/                   <span class="c"># CloudEvents envelope + payload</span>
+│   ├── limiter/                  <span class="c"># fixed concurrency limiter</span>
+│   └── metrics/                  <span class="c"># Prometheus helpers</span>
+├── build/
+│   ├── docker-compose.yml        <span class="c"># the whole system, one file</span>
+│   └── monitoring/               <span class="c"># Prometheus config, Grafana dashboards</span>
+├── tools/lbtest/                 <span class="c"># load-test client written in Go</span>
+├── scripts/                      <span class="c"># seed stock, make tokens, run tests, crash a replica</span>
+├── docs/                         <span class="c"># design notes, and this book</span>
+└── go.work                       <span class="c"># ties the Go modules together</span></code></pre>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">Every box in Figure 2.1 is a service in one file</li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L1–7</span></span><span class="d">The private network <code>flashsale-net</code> and the data volumes.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L84–112</span></span><span class="d"><code>traefik</code>: the front door and load balancer.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L208–250</span></span><span class="d"><code>api-gateway</code>: three replicas behind the public entrypoint.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L119–185</span></span><span class="d"><code>inventory-service</code>: three replicas behind the internal entrypoint.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L13–27</span></span><span class="d"><code>redis</code>: stock counters, holds and rate-limit buckets.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L30–58</span></span><span class="d"><code>kafka</code>: the event log (KRaft mode, one broker).</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L263–327</span></span><span class="d"><code>redis-exporter</code>, <code>prometheus</code>, <code>grafana</code>: the monitoring side.</span></li>
+<li class="g">Go code layout</li>
+<li><span class="f"><b>go.work</b></span><span class="d">Ties the two services, the shared <code>pkg/</code> modules and the load tester into one workspace.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">*</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b></span><span class="d">Each service’s entry point: reads settings, wires the parts, starts the server.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr></span><b class="nw"></b></span><span class="d">Code shared by both services: <code>events</code>, <code>limiter</code>, <code>metrics</code>.</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 3 ============ -->
+<section id="ch3" class="chapter">
+<header>
+<small>Chapter 3</small>
+<h2>The life of one request</h2>
+<p class="oneline">A purchase passes through nine checkpoints in a few milliseconds, and each one can stop it early with a specific status code.</p>
+</header>
+
+<p>Let's follow one real request. Sam wants two tickets for event <code>evt_123</code>. Their app sends:</p>
+<pre><code>POST http://localhost:8080/api/v1/tickets/reserve
+Authorization: Bearer eyJhbGciOiJIUzI1NiIs...
+Content-Type: application/json
+
+{ <span class="s">"event_id"</span>: <span class="s">"evt_123"</span>, <span class="s">"ticket_count"</span>: 2, <span class="s">"amount_cents"</span>: 15000 }</code></pre>
+
+<figure class="wide">
+<div class="plate" style="--mw:860px">
+<svg class="dg" viewBox="0 0 1000 470" role="img" aria-label="Sequence diagram of one reservation request">
+<g class="ttl" text-anchor="middle">
+<text x="60" y="26">Client</text><text x="215" y="26">Traefik public</text><text x="380" y="26">Gateway</text><text x="530" y="26">Traefik web</text><text x="690" y="26">Inventory</text><text x="840" y="26">Redis</text><text x="950" y="26">Kafka</text>
+</g>
+<g class="ln dash"><line x1="60" y1="36" x2="60" y2="460"/><line x1="215" y1="36" x2="215" y2="460"/><line x1="380" y1="36" x2="380" y2="460"/><line x1="530" y1="36" x2="530" y2="460"/><line x1="690" y1="36" x2="690" y2="460"/><line x1="840" y1="36" x2="840" y2="460"/><line x1="950" y1="36" x2="950" y2="460"/></g>
+<path class="lna" d="M60 60 H209" marker-end="url(#aa)"/><text x="137" y="52" text-anchor="middle" class="sm">① POST</text>
+<path class="lna" d="M215 85 H374" marker-end="url(#aa)"/><text x="297" y="77" text-anchor="middle" class="sm">② pick gateway</text>
+<path class="lnh" d="M380 110 H834" marker-end="url(#ah)"/><text x="610" y="102" text-anchor="middle" class="sm">③ rate limit: EVALSHA token_bucket</text>
+<path class="ln" d="M840 130 H386" marker-end="url(#ai)"/><text x="610" y="146" text-anchor="middle" class="sm">allowed, 17 left</text>
+<rect class="acc" x="320" y="160" width="120" height="30" rx="6"/><text x="380" y="180" text-anchor="middle" class="sm b">④ verify JWT</text>
+<path class="lna" d="M380 215 H524" marker-end="url(#aa)"/><text x="452" y="207" text-anchor="middle" class="sm">⑤ + X-User-ID</text>
+<path class="lna" d="M530 240 H684" marker-end="url(#aa)"/><text x="607" y="232" text-anchor="middle" class="sm">⑥ cap, pick, retry</text>
+<rect class="acc" x="630" y="254" width="120" height="30" rx="6"/><text x="690" y="274" text-anchor="middle" class="sm b">⑦ slot free?</text>
+<path class="lnh" d="M690 305 H834" marker-end="url(#ah)"/><text x="762" y="297" text-anchor="middle" class="sm">⑧ reserve.lua</text>
+<path class="ln" d="M840 325 H696" marker-end="url(#ai)"/><text x="762" y="341" text-anchor="middle" class="sm">1 = reserved</text>
+<path class="lna dash" d="M690 365 H944" marker-end="url(#aa)"/><text x="820" y="357" text-anchor="middle" class="sm">⑨ event (async)</text>
+<path class="lnok" d="M690 395 H66" marker-end="url(#ao)"/><text x="380" y="388" text-anchor="middle" class="tok b">202 Accepted · order_id · PENDING_PAYMENT</text>
+<text x="380" y="430" text-anchor="middle" class="sm">The reply goes back through every hop in reverse. Kafka delivery finishes after the reply has gone.</text>
+</svg>
+</div>
+<figcaption><b>Figure 3.1</b> The full trip. Pink arrows touch Redis, the shared state. The dashed arrow to Kafka does not block the reply.</figcaption>
+</figure>
+
+<h3>The nine checkpoints</h3>
+<ol>
+<li><b>Traefik, public door.</b> The request arrives on host port 8080, which Docker maps to Traefik's <code>public</code> entrypoint on port 8000. Traefik's router rule <code>PathPrefix(`/`)</code> matches, so it goes to the gateway service. Traefik picks one of three gateway copies using <b>power of two choices</b> (Chapter 4).</li>
+<li><b>Gateway: metrics.</b> The gateway's first middleware starts a timer and bumps the in-flight gauge, so even rejected requests are counted.</li>
+<li><b>Gateway: rate limit.</b> It works out Sam's IP address and runs a small Lua script in Redis that takes one token from that IP's bucket. No token? <span style="color:var(--hot)">429 Too Many Requests</span>, with a <code>Retry-After</code> header.</li>
+<li><b>Gateway: JWT check.</b> It verifies the token's signature with the shared secret and reads <code>user_id</code> from it. Missing or bad? <span style="color:var(--hot)">401 Unauthorized</span>.</li>
+<li><b>Gateway: forward.</b> It adds an <code>X-User-ID</code> header and sends the request to <code>http://traefik:80</code>, the internal door.</li>
+<li><b>Traefik, internal door.</b> Matches <code>PathPrefix(`/api/v1/tickets`)</code>. Checks the in-flight ceiling (over 200 in flight? <span style="color:var(--hot)">429</span>). Picks an inventory copy with power of two choices. If the connection fails, retries on another copy (up to 3 attempts).</li>
+<li><b>Inventory: concurrency limit.</b> Already handling 67 requests? <span style="color:var(--hot)">503 Service Unavailable</span> with <code>Retry-After: 1</code>.</li>
+<li><b>Inventory: reserve.</b> One Lua script in Redis checks whether Sam already has a hold, checks stock, decrements it and writes a 10-minute hold, all in one atomic step. Already holding? <span style="color:var(--hot)">409 Conflict</span>. None left? <span style="color:var(--hot)">410 Gone</span>.</li>
+<li><b>Inventory: publish.</b> Builds a <code>ticket.reserved</code> event and hands it to the Kafka writer, which sends it in the background. Then replies <span style="color:var(--ok)">202 Accepted</span>.</li>
+</ol>
+
+<p>Sam gets back:</p>
+<pre><code>HTTP/1.1 202 Accepted
+X-Gateway-Instance: 4f1c2a9b7e10      <span class="c"># which gateway copy</span>
+X-Served-By: 9a3d55e01c42             <span class="c"># which inventory copy</span>
+X-RateLimit-Limit: 20
+X-RateLimit-Remaining: 17
+
+{ <span class="s">"order_id"</span>: <span class="s">"ord_6f1e..."</span>, <span class="s">"status"</span>: <span class="s">"PENDING_PAYMENT"</span>, <span class="s">"expires_at"</span>: 1797674400 }   <span class="c"># Unix seconds, now + 10 min</span></code></pre>
+
+<div class="box sd"><b>System design link: why 202 and not 200?</b><p><code>202 Accepted</code> means "I have taken your request and the job is underway, but it is not finished." The ticket is held, not paid for. Payment will happen later, driven by the Kafka event. Using 202 tells the client honestly that the order is still <b>pending</b>. This is the standard pattern for <b>asynchronous APIs</b>.</p></div>
+
+<h3>Every possible answer</h3>
+<div class="scroll">
+<table>
+<thead><tr><th class="n">Code</th><th>Who says it</th><th>Meaning</th><th>What the client should do</th></tr></thead>
+<tbody>
+<tr><td class="n"><b style="color:var(--ok)">202</b></td><td>Inventory</td><td>Ticket held for 10 minutes</td><td>Go to payment</td></tr>
+<tr><td class="n"><b>400</b></td><td>Inventory</td><td>Bad JSON or missing user ID</td><td>Fix the request</td></tr>
+<tr><td class="n"><b>401</b></td><td>Gateway</td><td>No token or a bad token</td><td>Log in again</td></tr>
+<tr><td class="n"><b>409</b></td><td>Inventory</td><td>You already hold a ticket for this event</td><td>Use the existing order</td></tr>
+<tr><td class="n"><b>410</b></td><td>Inventory</td><td>Sold out</td><td>Stop trying</td></tr>
+<tr><td class="n"><b>429</b></td><td>Gateway or Traefik</td><td>Too many requests (yours, or everyone's)</td><td>Wait, then retry</td></tr>
+<tr><td class="n"><b>502</b></td><td>Traefik</td><td>Could not reach a backend</td><td>Retry with backoff</td></tr>
+<tr><td class="n"><b>503</b></td><td>Inventory</td><td>This copy is full right now</td><td>Retry after 1 second</td></tr>
+<tr><td class="n"><b>500</b></td><td>Inventory</td><td>Something unexpected, such as Redis down</td><td>Retry with backoff</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>Why the order of the checks matters</h3>
+<p>Notice that the cheapest checks come first and the most expensive (touching the stock) comes last. Every request turned away at step 3 never costs Redis a stock lookup. This is a general rule called <b>fail fast</b>: reject bad or excess work as early and as cheaply as possible, so the expensive parts only see requests that have a real chance of succeeding.</p>
+<figure>
+<div class="plate" style="--mw:560px">
+<svg class="dg" viewBox="0 0 720 220" role="img" aria-label="A funnel narrowing from all requests to reservations">
+<path d="M20 30 H700 L600 190 H120Z" fill="var(--acc-soft)" stroke="var(--acc)" stroke-width="1.5"/>
+<line class="grid" x1="45" y1="70" x2="675" y2="70"/>
+<line class="grid" x1="70" y1="110" x2="650" y2="110"/>
+<line class="grid" x1="95" y1="150" x2="625" y2="150"/>
+<text x="360" y="56" text-anchor="middle" class="b">All requests</text>
+<text x="360" y="96" text-anchor="middle">rate limit: cost ≈ one tiny Redis script</text>
+<text x="360" y="136" text-anchor="middle">JWT: cost ≈ CPU only, no network</text>
+<text x="360" y="176" text-anchor="middle" class="b">Reservation: the only step that touches stock</text>
+</svg>
+</div>
+<figcaption><b>Figure 3.2</b> Fail fast. Each layer removes requests before the next, more valuable layer has to look at them.</figcaption>
+</figure>
+<div class="box warn"><b>Watch out: rate limit before auth</b><p>You might expect "check identity first". Here the rate limiter runs <i>before</i> the JWT check on purpose. An attacker sending millions of junk tokens would otherwise make the gateway do signature checks for every one. With the limiter first, junk traffic is turned away after one cheap Redis call. The cost is that limits are per IP, not per user, which Chapter 6 discusses.</p></div>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">The nine checkpoints, in order</li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L91, 220–225</span></span><span class="d">① Traefik’s public entrypoint <code>:8000</code> and the router that sends everything to a gateway replica.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L101</span></span><span class="d">② <code>metrics.Instrument("tickets")</code> starts the timer and the in-flight gauge.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L102</span></span><span class="d">③ <code>RateLimitMiddleware</code>: one token from this IP’s bucket, or 429.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L103</span></span><span class="d">④ <code>JWTAuth</code>: valid signature and <code>user_id</code>, or 401.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L105–110</span></span><span class="d">⑤ Copies the user ID into <code>X-User-ID</code> and hands the request to the reverse proxy.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L134–135</span></span><span class="d">⑥ Traefik’s internal router: <code>PathPrefix(`/api/v1/tickets`)</code> on the <code>web</code> entrypoint.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L143–144, 154</span></span><span class="d">⑥ The shared in-flight ceiling (200), applied before the retry middleware.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L58–59</span></span><span class="d">⑦ The inventory handler chain: metrics → per-replica limiter → handler.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr></span><b class="nw">inventory_handler.go</b><span class="ln">L73–92</span></span><span class="d">⑧ Calls the Redis script and maps its answer to 202, 409 or 410.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr></span><b class="nw">inventory_handler.go</b><span class="ln">L95–105</span></span><span class="d">⑨ Builds the CloudEvent and hands it to the Kafka writer.</span></li>
+</ul></aside>
+</section>

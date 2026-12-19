@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Selling the last ticket</title>
+<meta name="claude:search" content="A long-form illustrated book that explains a Go flash-sale ticket backend from the big picture down to individual lines of code. Readers follow one request through Traefik, an API gateway, a Redis rate limiter, an inventory service, Redis Lua scripts and Kafka, with diagrams and charts tying each part to system design concepts. It reads like a technical field guide or system design handbook.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a technical book for software engineers, calm and patient, written for people new to backend systems
+   IDEA a printed field guide to one machine: cover plate, numbered chapters, margin notes, engineering plates for every mechanism
+   PICTURE the cover is the whole system as a route of stations with a ticket-request travelling through it; every chapter has its own plate
+   COLOUR deep sea #0a2540 for the cover and part bands, white reading ground, sky blue for the request path, signal pink for the thing that matters
+   TYPE Hanken Grotesk 300 very large for titles, Hanken Grotesk for text, JetBrains Mono for code
+   LAYOUT laptop: sticky chapter rail on the left, 740px reading column, plates allowed wider; phone: one column, plates scroll sideways */
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#0b1a2e);
+--ink:light-dark(#0f1e33,#e8eef6);
+--ink2:light-dark(#4a5a70,#a3b3c8);
+--line:light-dark(#d6dee9,#25394f);
+--card:light-dark(#f3f6fa,#10233a);
+--acc:light-dark(#1d78b8,#8fd3ff);
+--acc-soft:light-dark(#e2f2fd,#123650);
+--hot:light-dark(#d42a60,#ff6f97);
+--hot-soft:light-dark(#ffe6ee,#3b1a2d);
+--ok:light-dark(#1f8a5b,#5fd39c);
+--ok-soft:light-dark(#e2f6ec,#123a2b);
+--sea:#0a2540;--sky:#8fd3ff;--pink:#ff5c8a;
+--s1:light-dark(#1d78b8,#3f97dc);--s2:light-dark(#d0652e,#d97a45);
+--code-bg:light-dark(#0a2540,#06121f);--code-ink:#e3eefb;
+--mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+--sans:"Hanken Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:24px}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.65 var(--sans);overflow-x:clip;-webkit-font-smoothing:antialiased}
+a{color:var(--acc);text-underline-offset:3px}
+h1,h2,h3,h4{font-weight:600;line-height:1.15;letter-spacing:-.02em;margin:0}
+p{margin:0 0 1em}
+code{font-family:var(--mono);font-size:.86em;background:var(--card);border:1px solid var(--line);border-radius:5px;padding:.05em .35em;overflow-wrap:anywhere}
+pre{background:var(--code-bg);color:var(--code-ink);font:14px/1.6 var(--mono);padding:18px 20px;border-radius:10px;overflow-x:auto;margin:0 0 1.4em;tab-size:4}
+pre code{background:none;border:0;padding:0;font-size:inherit;color:inherit;overflow-wrap:normal}
+pre .c{color:#8ea8c6}
+pre .k{color:#8fd3ff}
+pre .s{color:#ffb3c8}
+pre .h{background:rgba(255,92,138,.22);border-radius:3px}
+.band{padding-block:clamp(28px,4vw,64px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+
+/* cover */
+.cover{background:var(--sea);color:#fff;margin-top:calc(-1*env(safe-area-inset-top,0px));padding-top:calc(env(safe-area-inset-top,0px) + 3rem)}
+.cover-in{max-width:1240px;margin:0 auto}
+.cover h1{font-weight:300;font-size:clamp(44px,7vw,84px);line-height:1.02;max-width:11ch}
+.cover .sub{font-size:clamp(17px,1.6vw,20px);color:#cfe6f7;max-width:46ch;margin:18px 0 0}
+.cover-top{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:40px;align-items:end}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:#1d3b5c;border:1px solid #1d3b5c;border-radius:10px;overflow:hidden}
+.figs div{background:var(--sea);padding:16px 18px}
+.figs b{display:block;font-weight:300;font-size:clamp(28px,3.4vw,42px);line-height:1;color:#fff;white-space:nowrap}
+.figs span{font-size:14px;color:#a9c7e0;display:block;margin-top:6px}
+.figs .pk b{color:var(--pink)}
+.cover-plate{margin-top:36px;overflow-x:auto}
+.cover-plate svg{display:block;width:100%;min-width:760px;height:auto}
+.cover-note{font-size:14px;color:#a9c7e0;margin-top:10px}
+@media(max-width:860px){.cover-top{grid-template-columns:1fr}}
+
+/* book layout */
+.book{display:grid;grid-template-columns:250px minmax(0,1fr);gap:48px;max-width:1240px;margin:0 auto;padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.rail{position:sticky;top:0;align-self:start;max-height:100vh;overflow-y:auto;padding:28px 0 40px;font-size:14px;line-height:1.35}
+.rail h4{font-size:14px;color:var(--ink2);font-weight:600;margin:18px 0 6px;letter-spacing:0}
+.rail a{display:flex;gap:8px;color:var(--ink2);text-decoration:none;padding:5px 8px;border-radius:6px;border-left:2px solid transparent}
+.rail a span{color:var(--ink2);opacity:.7;width:1.4em;flex:none;font-variant-numeric:tabular-nums}
+.rail a:hover{background:var(--card);color:var(--ink)}
+.rail a.on{color:var(--ink);background:var(--acc-soft);border-left-color:var(--acc)}
+main{padding-block:28px 80px;max-width:800px}
+@media(max-width:1080px){.book{grid-template-columns:1fr}.rail{display:none}main{margin:0 auto}}
+
+/* parts and chapters */
+.part{background:var(--sea);color:#fff;border-radius:14px;padding:clamp(24px,4vw,40px);margin:64px 0 40px}
+.part small{display:block;color:var(--sky);font-size:15px;font-weight:600}
+.part h2{font-weight:300;font-size:clamp(32px,4.4vw,48px);margin:6px 0 10px}
+.part p{color:#cfe6f7;margin:0;max-width:58ch}
+.chapter{padding-top:12px;margin-bottom:56px}
+.chapter>header{border-top:1px solid var(--line);padding-top:28px;margin-bottom:22px}
+.chapter>header small{color:var(--acc);font-weight:600;font-size:15px}
+.chapter>header h2{font-size:clamp(30px,4vw,42px);margin:6px 0 14px}
+.lede{font-size:clamp(18px,1.6vw,20px);color:var(--ink2);line-height:1.55}
+main h3{font-size:23px;margin:2em 0 .6em}
+main h4{font-size:18px;margin:1.6em 0 .5em}
+main ul,main ol{padding-left:1.3em;margin:0 0 1.2em}
+main li{margin:.3em 0}
+
+/* callouts */
+.box{border-radius:10px;padding:16px 20px;margin:0 0 1.4em;border:1px solid var(--line);background:var(--card)}
+.box>b:first-child{display:block;font-size:15px;margin-bottom:4px}
+.box p:last-child,.box ul:last-child{margin-bottom:0}
+.box.sd{background:var(--acc-soft);border-color:color-mix(in srgb,var(--acc) 35%,transparent)}
+.box.sd>b:first-child{color:var(--acc)}
+.box.warn{background:var(--hot-soft);border-color:color-mix(in srgb,var(--hot) 35%,transparent)}
+.box.warn>b:first-child{color:var(--hot)}
+.box.idea{background:var(--ok-soft);border-color:color-mix(in srgb,var(--ok) 35%,transparent)}
+.box.idea>b:first-child{color:var(--ok)}
+.oneline{font-size:18px;border-left:3px solid var(--acc);padding:4px 0 4px 16px;margin:0 0 1.4em}
+
+/* figures */
+figure{margin:0 0 1.8em}
+.plate{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;overflow-x:auto}
+.plate svg{display:block;width:100%;height:auto;min-width:var(--mw,620px)}
+figcaption{font-size:15px;color:var(--ink2);margin-top:10px;line-height:1.5}
+figcaption b{color:var(--ink)}
+@media(min-width:1180px){.wide{margin-right:-180px}}
+
+/* svg vocabulary */
+.dg text{font-family:var(--sans);font-size:14px;fill:var(--ink)}
+.dg .sm{font-size:13px;fill:var(--ink2)}
+.dg .mono{font-family:var(--mono);font-size:13px}
+.dg .b{font-weight:600}
+.dg .ttl{font-size:15px;font-weight:600}
+.dg .w{fill:#fff}
+.dg .box{fill:var(--bg);stroke:var(--line);stroke-width:1.5}
+.dg .acc{fill:var(--acc-soft);stroke:var(--acc);stroke-width:1.5}
+.dg .hot{fill:var(--hot-soft);stroke:var(--hot);stroke-width:1.5}
+.dg .okf{fill:var(--ok-soft);stroke:var(--ok);stroke-width:1.5}
+.dg .zone{fill:none;stroke:var(--line);stroke-width:1.5;stroke-dasharray:6 5}
+.dg .ln{stroke:var(--ink2);stroke-width:1.6;fill:none}
+.dg .lna{stroke:var(--acc);stroke-width:2.2;fill:none}
+.dg .lnh{stroke:var(--hot);stroke-width:2.2;fill:none}
+.dg .lnok{stroke:var(--ok);stroke-width:2.2;fill:none}
+.dg .dash{stroke-dasharray:5 5}
+.dg .ta{fill:var(--acc)}
+.dg .th{fill:var(--hot)}
+.dg .tok{fill:var(--ok)}
+.dg .t2{fill:var(--ink2)}
+.dg .grid{stroke:var(--line);stroke-width:1}
+.mk-i{fill:var(--ink2)}
+.mk-a{fill:var(--acc)}
+.mk-h{fill:var(--hot)}
+.mk-o{fill:var(--ok)}
+
+/* tables and bars */
+.scroll{overflow-x:auto;margin:0 0 1.6em}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--ink2);font-size:14px}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td code{white-space:nowrap}
+.bars{display:grid;gap:10px;margin:0 0 1.6em}
+.bar{display:grid;grid-template-columns:minmax(8em,13em) minmax(0,1fr) max-content;gap:12px;align-items:center;font-size:15px}
+.bar i{display:block;height:14px;border-radius:0 4px 4px 0;background:var(--ink2);opacity:.55}
+.bar i.a{background:var(--acc);opacity:1}
+.bar i.h{background:var(--hot);opacity:1}
+.bar b{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.chart{position:relative;height:260px}
+.chart svg{position:absolute;inset:0;width:100%;height:100%}
+.chart-t{font-weight:600;font-size:15px;margin:0 0 4px}
+.legend{display:flex;flex-wrap:wrap;gap:16px;font-size:14px;color:var(--ink2);margin:0 0 8px}
+.legend span::before{content:"";display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle;background:var(--c)}
+.tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13px;padding:6px 9px;border-radius:6px;white-space:nowrap;transform:translate(-50%,-115%);opacity:0;transition:opacity .12s}
+@media(max-width:700px){.charts{grid-template-columns:1fr}.bar{grid-template-columns:minmax(0,1fr) max-content}.bar i{grid-column:1/-1;grid-row:2}}
+@media(max-width:600px){body{font-size:16px}table{font-size:13px}th,td{padding:6px 4px}pre{font-size:13px;padding:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flex;justify-content:space-between;gap:12px;border:0;padding:3px 0}.stack td::before{content:attr(data-l);color:var(--ink2);font-weight:600;flex:none}}
+.toc{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 32px;margin:0 0 1em}
+.toc div{margin-bottom:14px}
+.toc h4{font-size:16px;color:var(--acc);margin:0 0 6px}
+.toc a{display:block;color:var(--ink);text-decoration:none;padding:3px 0;border-bottom:1px solid var(--line)}
+.toc a:hover{color:var(--acc)}
+@media(max-width:640px){.toc{grid-template-columns:1fr}}
+.gloss{display:grid;grid-template-columns:minmax(9em,14em) minmax(0,1fr);gap:8px 20px;margin:0}
+.gloss dt{font-weight:600}
+.gloss dd{margin:0;color:var(--ink2)}
+@media(max-width:600px){.gloss{grid-template-columns:1fr;gap:2px}.gloss dd{margin-bottom:10px}}
+code,pre{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
+@page{size:A4;margin:16mm 15mm 18mm}
+@page:first{margin:0}
+@media print{
+:root{color-scheme:light!important}
+html,body{background:#fff}
+*{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.rail,.tip,details>summary{display:none!important}
+.book{display:block!important}
+main{max-width:none;padding:0;margin:0}
+body{font-size:11.5pt;line-height:1.55}
+.cover{margin:0;padding:28mm 18mm 18mm;break-after:page;height:297mm;box-sizing:border-box;overflow:hidden}
+.toc{break-inside:avoid}
+.cover-top{grid-template-columns:1fr}
+.cover-plate,.plate,pre,.scroll{overflow:visible}
+.cover-plate svg,.plate svg{min-width:0!important}
+pre{white-space:pre-wrap;word-break:break-word;font-size:9pt}
+.part{break-before:page;break-after:page;margin:0;min-height:calc(297mm - 60mm);display:flex;flex-direction:column;justify-content:center}
+.chapter{break-before:page;margin-bottom:0}
+.where li{break-inside:avoid}.where>h3{break-after:avoid}
+#start{break-before:auto}
+figure,.box,.bars,tr,.charts,pre,.oneline{break-inside:avoid}
+h2,h3,h4{break-after:avoid}
+details::details-content{content-visibility:visible;display:block}
+.chart{height:220px}
+a{color:inherit;text-decoration:none}
+table{font-size:9.5pt}
+.charts{grid-template-columns:1fr 1fr}
+}
+.where{margin:2.4em 0 0;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--bg)}
+.where>h3{margin:0;padding:11px 18px;background:var(--sea);color:#fff;font-size:15px;font-weight:600;display:flex;gap:10px;align-items:center;letter-spacing:0}
+.where>h3 svg{color:#8fd3ff;flex:none}
+.where ul{list-style:none;margin:0;padding:0}
+.where li{display:grid;grid-template-columns:minmax(0,21em) minmax(0,1fr);gap:4px 20px;padding:9px 18px;border-top:1px solid var(--line);margin:0}
+.where li:first-child{border-top:0}
+.where li.g{display:block;background:var(--card);font-size:13px;font-weight:600;color:var(--ink2);padding:7px 18px}
+.where .f{font:12.5px/1.55 var(--mono);min-width:0}
+.nw{white-space:nowrap}
+.where .f .dir{color:var(--ink2)}
+.where .f b{font-weight:600;color:var(--ink)}
+.where .ln{display:inline-block;margin-left:6px;padding:0 6px;border-radius:5px;background:var(--acc-soft);color:var(--acc);font:600 12px/1.6 var(--mono)}
+.where .d{font-size:15px;line-height:1.5;color:var(--ink2);min-width:0}
+.where .d code{font-size:.84em}
+@media(max-width:700px){.where li{grid-template-columns:1fr}}
+.codeidx{table-layout:fixed;width:100%}.codeidx th:nth-child(1){width:22%}.codeidx th:nth-child(2){width:42%}
+.codeidx code.p{overflow-wrap:normal;white-space:normal}
+.codeidx td.area{font-weight:600;vertical-align:top}
+.codeidx tr.first td{border-top:2px solid var(--line)}
+.codeidx .ln{display:inline-block;padding:0 6px;border-radius:5px;background:var(--acc-soft);color:var(--acc);font:600 12px/1.6 var(--mono);white-space:nowrap}
+@media(max-width:600px){.codeidx{table-layout:auto}.codeidx th{width:auto!important}.codeidx td.area{color:var(--acc)}.codeidx.stack td{display:block;text-align:left;padding:3px 0}.codeidx.stack td::before{display:inline-block;width:3.6em}.codeidx .ln{margin-top:2px}}
+footer.end{border-top:1px solid var(--line);color:var(--ink2);font-size:15px;padding-top:20px;margin-top:40px}
+</style>
+</head>
+<body>
+
+<!-- shared arrowheads, referenced by every diagram -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<defs>
+<marker id="ai" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-i" d="M0 0L10 5L0 10z"/></marker>
+<marker id="aa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-a" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-h" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ao" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-o" d="M0 0L10 5L0 10z"/></marker>
+</defs>
+</svg>
+
+<header class="cover band">
+<div class="cover-in">
+<div class="cover-top">
+<div>
+<h1>Selling the last ticket</h1>
+<p class="sub">An illustrated guide to the flash-sale-system backend: what every part does, why it is built that way, and which system design ideas it puts to work. Written for engineers meeting backend systems for the first time.</p>
+</div>
+<div class="figs" aria-label="Headline results">
+<div><b>800,000</b><span>requests in the big test</span></div>
+<div><b>600,000</b><span>tickets on sale</span></div>
+<div class="pk"><b>0</b><span>tickets sold twice</span></div>
+</div>
+</div>
+
+<div class="cover-plate">
+<svg viewBox="0 0 1200 330" role="img" aria-label="The system as a route: client, Traefik public entrypoint, three API gateways, Traefik internal entrypoint, three inventory replicas, then Redis and Kafka">
+<defs>
+<marker id="cw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#5d7fa3"/></marker>
+</defs>
+<g font-family="Hanken Grotesk, system-ui, sans-serif">
+<!-- zones -->
+<rect x="150" y="20" width="900" height="290" rx="16" fill="#0e2e4f" stroke="#1d4a74" stroke-dasharray="6 6"/>
+<text x="170" y="48" fill="#8fd3ff" font-size="14" font-weight="600">Docker network: flashsale-net</text>
+<text x="170" y="68" fill="#a9c7e0" font-size="13">nothing in here is reachable from outside except port 8080</text>
+<!-- client -->
+<g transform="translate(20,140)">
+<rect width="110" height="70" rx="12" fill="#13375c" stroke="#8fd3ff"/>
+<text x="55" y="32" fill="#fff" font-size="15" font-weight="600" text-anchor="middle">You</text>
+<text x="55" y="52" fill="#a9c7e0" font-size="13" text-anchor="middle">curl, browser</text>
+</g>
+<!-- traefik public -->
+<g transform="translate(190,130)">
+<rect width="120" height="90" rx="12" fill="#13375c" stroke="#8fd3ff"/>
+<text x="60" y="34" fill="#fff" font-size="15" font-weight="600" text-anchor="middle">Traefik</text>
+<text x="60" y="54" fill="#a9c7e0" font-size="13" text-anchor="middle">public :8000</text>
+<text x="60" y="72" fill="#a9c7e0" font-size="13" text-anchor="middle">picks a gateway</text>
+</g>
+<!-- gateways -->
+<g fill="#13375c" stroke="#5d7fa3">
+<rect x="360" y="90" width="150" height="50" rx="10"/><rect x="360" y="150" width="150" height="50" rx="10"/><rect x="360" y="210" width="150" height="50" rx="10"/>
+</g>
+<g fill="#fff" font-size="14" text-anchor="middle"><text x="435" y="120">API gateway 1</text><text x="435" y="180">API gateway 2</text><text x="435" y="240">API gateway 3</text></g>
+<text x="435" y="285" fill="#a9c7e0" font-size="13" text-anchor="middle">rate limit, JWT check</text>
+<!-- traefik web -->
+<g transform="translate(560,130)">
+<rect width="120" height="90" rx="12" fill="#13375c" stroke="#8fd3ff"/>
+<text x="60" y="34" fill="#fff" font-size="15" font-weight="600" text-anchor="middle">Traefik</text>
+<text x="60" y="54" fill="#a9c7e0" font-size="13" text-anchor="middle">internal :80</text>
+<text x="60" y="72" fill="#a9c7e0" font-size="13" text-anchor="middle">picks a replica</text>
+</g>
+<!-- inventory -->
+<g fill="#13375c" stroke="#5d7fa3">
+<rect x="730" y="90" width="150" height="50" rx="10"/><rect x="730" y="150" width="150" height="50" rx="10"/><rect x="730" y="210" width="150" height="50" rx="10"/>
+</g>
+<g fill="#fff" font-size="14" text-anchor="middle"><text x="805" y="120">Inventory 1</text><text x="805" y="180">Inventory 2</text><text x="805" y="240">Inventory 3</text></g>
+<text x="805" y="285" fill="#a9c7e0" font-size="13" text-anchor="middle">reserve the ticket</text>
+<!-- stores -->
+<g transform="translate(940,95)">
+<path d="M0 12 a50 12 0 0 0 100 0 v46 a50 12 0 0 1 -100 0z" fill="#3b1a2d" stroke="#ff5c8a"/>
+<ellipse cx="50" cy="12" rx="50" ry="12" fill="#4a2038" stroke="#ff5c8a"/>
+<text x="50" y="46" fill="#fff" font-size="15" font-weight="600" text-anchor="middle">Redis</text>
+<text x="50" y="88" fill="#ffb3c8" font-size="13" text-anchor="middle">stock lives here</text>
+</g>
+<g transform="translate(1080,175)">
+<rect width="100" height="60" rx="10" fill="#13375c" stroke="#8fd3ff"/>
+<text x="50" y="28" fill="#fff" font-size="15" font-weight="600" text-anchor="middle">Kafka</text>
+<text x="50" y="47" fill="#a9c7e0" font-size="13" text-anchor="middle">event log</text>
+</g>
+<!-- wires -->
+<g stroke="#5d7fa3" stroke-width="1.6" fill="none" marker-end="url(#cw)">
+<path d="M130 175H188"/>
+<path d="M310 160L358 115"/><path d="M310 175H358"/><path d="M310 190L358 235"/>
+<path d="M510 115L558 160"/><path d="M510 175H558"/><path d="M510 235L558 190"/>
+<path d="M680 160L728 115"/><path d="M680 175H728"/><path d="M680 190L728 235"/>
+<path d="M880 165L938 130"/><path d="M880 185Q1000 205 1078 205"/>
+</g>
+<!-- the travelling request -->
+<path id="route" d="M130 175H310L360 175H510L560 175H680L730 175H880L940 130" fill="none" stroke="none"/>
+<path d="M130 175H190M310 175H360M510 175H560M680 175H730M880 175L940 130" fill="none" stroke="#8fd3ff" stroke-width="3" stroke-linecap="round" opacity=".9"/>
+<g id="tok">
+<rect x="-17" y="-11" width="34" height="22" rx="4" fill="#ff5c8a"/>
+<circle cx="-17" cy="0" r="4" fill="#0e2e4f"/><circle cx="17" cy="0" r="4" fill="#0e2e4f"/>
+<animateMotion dur="5s" repeatCount="indefinite" rotate="0" keyPoints="0;1;1" keyTimes="0;.8;1" calcMode="linear"><mpath href="#route"/></animateMotion>
+</g>
+</g>
+</svg>
+</div>
+<p class="cover-note">The pink ticket is one request. Follow it through the book: every chapter zooms into one of these boxes.</p>
+</div>
+</header>
+
+<div class="book">
+<nav class="rail" aria-label="Chapters">
+<h4>The big picture</h4>
+<a href="#ch1"><span>1</span>The last-ticket problem</a>
+<a href="#ch2"><span>2</span>The system on one page</a>
+<a href="#ch3"><span>3</span>The life of one request</a>
+<h4>The front door</h4>
+<a href="#ch4"><span>4</span>Traefik</a>
+<a href="#ch5"><span>5</span>The API gateway</a>
+<a href="#ch6"><span>6</span>Rate limiting</a>
+<h4>The heart</h4>
+<a href="#ch7"><span>7</span>The inventory service</a>
+<a href="#ch8"><span>8</span>Redis and atomicity</a>
+<a href="#ch9"><span>9</span>Kafka and events</a>
+<h4>Staying alive under load</h4>
+<a href="#ch10"><span>10</span>Concurrency limits</a>
+<a href="#ch11"><span>11</span>Scaling and failure</a>
+<a href="#ch12"><span>12</span>Observability</a>
+<h4>Build, prove, grow</h4>
+<a href="#ch13"><span>13</span>Code, containers, Compose</a>
+<a href="#ch14"><span>14</span>Testing and evidence</a>
+<a href="#ch15"><span>15</span>What comes next</a>
+<h4>Appendices</h4>
+<a href="#apA"><span>A</span>Concept map</a>
+<a href="#apB"><span>B</span>Cheat sheets</a>
+<a href="#apC"><span>C</span>Glossary</a>
+<a href="#apD"><span>D</span>Code index</a>
+</nav>
+
+<main>
+<section id="start" class="chapter">
+<header>
+<h2>How to read this book</h2>
+</header>
+<p class="lede">This book explains one real codebase, the <code>flash-sale-system</code> repository, from the outside in. You do not need backend experience. If you can read a little code in any language, you can follow it.</p>
+<p>It goes in three passes. <b>Part I</b> shows the whole system and the path of one request. <b>Parts II and III</b> open each box in turn, down to individual lines of Go, Lua and YAML. <b>Parts IV and V</b> cover what happens under heavy load, how the system is watched, built and tested, and what is still missing.</p>
+<p>Every chapter uses the same four kinds of side note:</p>
+<div class="box sd"><b>System design link</b><p>Connects what the code does to a named idea you will meet in system design interviews and books: load balancing, idempotency, back-pressure, and so on.</p></div>
+<div class="box idea"><b>In plain words</b><p>An everyday comparison for when the technical words get in the way.</p></div>
+<div class="box warn"><b>Watch out</b><p>A subtle point, a trade-off, or a gap in the current code. Good engineers learn as much from these as from the parts that work.</p></div>
+<p class="oneline">And each chapter opens with its main point in one sentence, like this one.</p>
+
+<h3>Contents</h3>
+<div class="toc">
+<div><h4>Part I · The big picture</h4><a href="#ch1">1. The last-ticket problem</a><a href="#ch2">2. The system on one page</a><a href="#ch3">3. The life of one request</a></div>
+<div><h4>Part II · The front door</h4><a href="#ch4">4. Traefik: reverse proxy and load balancer</a><a href="#ch5">5. The API gateway</a><a href="#ch6">6. Rate limiting with a shared token bucket</a></div>
+<div><h4>Part III · The heart</h4><a href="#ch7">7. The inventory service</a><a href="#ch8">8. Redis and the atomic reservation</a><a href="#ch9">9. Kafka and events</a></div>
+<div><h4>Part IV · Staying alive under load</h4><a href="#ch10">10. Concurrency limits and Little's Law</a><a href="#ch11">11. Scaling, failure and self-healing</a><a href="#ch12">12. Observability</a></div>
+<div><h4>Part V · Build, prove, grow</h4><a href="#ch13">13. Code, containers and Compose</a><a href="#ch14">14. Testing and the evidence</a><a href="#ch15">15. What comes next</a></div>
+<div><h4>Appendices</h4><a href="#apA">A. System design concept map</a><a href="#apB">B. Cheat sheets</a><a href="#apC">C. Glossary</a><a href="#apD">D. Code index</a></div>
+</div>
+</section>

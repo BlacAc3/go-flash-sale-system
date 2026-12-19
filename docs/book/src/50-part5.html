@@ -1,0 +1,282 @@
+
+<div class="part" id="part5">
+<small>Part V</small>
+<h2>Build, prove, grow</h2>
+<p>How the code is packaged and started, how the project proves its claims with numbers, and what it would take to make it production-grade.</p>
+</div>
+
+<!-- ============ CHAPTER 13 ============ -->
+<section id="ch13" class="chapter">
+<header>
+<small>Chapter 13</small>
+<h2>Code, containers and Compose</h2>
+<p class="oneline">One Go workspace holds every module, one Dockerfile turns any service into a tiny static image, and one Compose file starts the whole system in dependency order.</p>
+</header>
+
+<h3>The Go workspace</h3>
+<p>The repository holds several Go <b>modules</b> (each with its own <code>go.mod</code>): the two services and three shared packages. A <code>go.work</code> file at the root ties them together:</p>
+<pre><code>go 1.26.0
+
+use (
+    ./pkg/events      <span class="c">// CloudEvents types, shared by producer and future consumers</span>
+    ./pkg/limiter     <span class="c">// the concurrency limiter</span>
+    ./pkg/metrics     <span class="c">// Prometheus helpers</span>
+    ./services/api-gateway
+    ./services/inventory-service
+)</code></pre>
+<p>With the workspace, a change in <code>pkg/events</code> is picked up by both services immediately, with no publishing step. This is a <b>monorepo</b>: all services in one repository, so a change that touches the event format and both sides can be made, reviewed and tested together. The load tester in <code>tools/lbtest</code> is deliberately kept out of the workspace so its dependencies never leak into the services.</p>
+<div class="box sd"><b>System design link: shared libraries vs shared services</b><p>Sharing a <i>library</i> (<code>pkg/metrics</code>) means every service has the same behaviour compiled in, with no network hop. The cost is that updating it means rebuilding every service. Sharing a <i>service</i> (a central "metrics service") is the opposite trade. Small, stable helpers fit libraries; things with their own state fit services.</p></div>
+
+<h3>The multi-stage Dockerfile</h3>
+<p>Both services are built by one parameterised Dockerfile in two stages:</p>
+<figure>
+<div class="plate" style="--mw:620px">
+<svg class="dg" viewBox="0 0 760 240" role="img" aria-label="Builder stage with the Go toolchain produces a binary copied into a small runtime stage">
+<rect class="box" x="20" y="30" width="300" height="180" rx="12"/>
+<text x="170" y="58" text-anchor="middle" class="ttl">Stage 1: builder</text>
+<text x="40" y="88" class="sm mono">golang:1.26-alpine</text>
+<text x="40" y="112" class="sm">copy go.work, pkg/, services/</text>
+<text x="40" y="134" class="sm mono">CGO_ENABLED=0 go build</text>
+<text x="40" y="156" class="sm mono">-ldflags="-s -w"</text>
+<text x="40" y="188" class="sm">hundreds of MB, thrown away</text>
+<rect class="okf" x="440" y="30" width="300" height="180" rx="12"/>
+<text x="590" y="58" text-anchor="middle" class="ttl">Stage 2: runtime</text>
+<text x="460" y="88" class="sm mono">alpine:3.20</text>
+<text x="460" y="112" class="sm">+ ca-certificates, tzdata</text>
+<text x="460" y="134" class="sm">+ one static binary</text>
+<text x="460" y="156" class="sm">runs as appuser, not root</text>
+<text x="460" y="188" class="sm">tens of MB, shipped</text>
+<rect class="ta" x="345" y="105" width="70" height="30" rx="6"/><text x="380" y="125" text-anchor="middle" class="b">binary</text>
+<path class="lna" d="M320 120 H343" marker-end="url(#aa)"/><path class="lna" d="M415 120 H438" marker-end="url(#aa)"/>
+</svg>
+</div>
+<figcaption><b>Figure 13.1</b> The compiler never ships. Only the binary does.</figcaption>
+</figure>
+<ul>
+<li><b><code>CGO_ENABLED=0</code></b> makes a fully static binary that depends on no system C library, so it runs on any Linux.</li>
+<li><b><code>-ldflags="-s -w"</code></b> strips debug symbols, making the binary smaller.</li>
+<li><b>A non-root user</b> means a bug that lets an attacker run code gives them a powerless account, not root inside the container.</li>
+<li><b>Small images</b> pull faster, start faster (which matters for scaling and self-healing), and contain fewer packages that could have vulnerabilities.</li>
+</ul>
+<div class="box warn"><b>Watch out: hard-coded architecture</b><p>The build sets <code>GOARCH=amd64</code>. On an Apple Silicon Mac or an ARM server the image would run under emulation, slowly. Using Docker's <code>TARGETARCH</code> build argument would build for whatever machine is building.</p></div>
+
+<h3>Compose: the whole system in one file</h3>
+<p><code>build/docker-compose.yml</code> describes ten services (thirteen containers once the replicas are counted), their network, settings and start order. A few features do a lot of work:</p>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Feature</th><th>Used for</th></tr></thead>
+<tbody>
+<tr><td data-l="Feature"><code>depends_on: condition: service_healthy</code></td><td data-l="Used for">Inventory waits until Redis answers <code>PING</code> and Kafka answers an API-versions call. Without this, services would start, fail to connect, and crash-loop.</td></tr>
+<tr><td data-l="Feature"><code>healthcheck</code></td><td data-l="Used for">Every core container has one: <code>redis-cli ping</code>, a Kafka admin call, <code>wget /healthz</code> for the services.</td></tr>
+<tr><td data-l="Feature"><code>deploy.replicas: 3</code></td><td data-l="Used for">Three copies of each service from the start; <code>--scale</code> changes it.</td></tr>
+<tr><td data-l="Feature"><code>restart: unless-stopped</code></td><td data-l="Used for">Docker restarts crashed containers (Chapter 11).</td></tr>
+<tr><td data-l="Feature"><code>profiles: [lb-demo]</code></td><td data-l="Used for">The slow replica only starts when asked: <code>docker compose --profile lb-demo up -d</code>.</td></tr>
+<tr><td data-l="Feature"><code>extends</code></td><td data-l="Used for">The slow replica reuses the inventory definition and changes one variable.</td></tr>
+<tr><td data-l="Feature"><code>${VAR:-default}</code></td><td data-l="Used for">Limits, balancing strategy and ports can be overridden from the shell for experiments.</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box sd"><b>System design link: configuration as code</b><p>Everything needed to run the system is in version-controlled files: the Compose file, the Traefik labels, the Prometheus config, the Grafana dashboard. A new machine runs one command and gets an identical system. Settings come from environment variables (one of the <b>twelve-factor app</b> rules), so the same image runs in dev and production with different values.</p></div>
+
+<h3>Running it</h3>
+<pre><code>cd build
+docker compose up -d --build              <span class="c"># build images, start everything</span>
+../scripts/seed-stock.sh evt-1 100        <span class="c"># put 100 tickets on sale</span>
+TOKEN=$(../scripts/make-token.py user-1)  <span class="c"># sign a JWT</span>
+
+curl -X POST localhost:8080/api/v1/tickets/reserve \
+     -H "Authorization: Bearer $TOKEN" \
+     -d '{"event_id":"evt-1","ticket_count":1,"amount_cents":5000}'</code></pre>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li><span class="f"><b>go.work</b></span><span class="d">The Go workspace.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr></span><b class="nw">Dockerfile</b><span class="ln">L1–17</span></span><span class="d">Build stage: copies <code>go.work</code>, <code>pkg/</code> and the service, then builds a static binary (line 17).</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr></span><b class="nw">Dockerfile</b><span class="ln">L19–30</span></span><span class="d">Runtime stage: small Alpine image, non-root user.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr></span><b class="nw">Dockerfile</b></span><span class="d">The same pattern for the inventory service.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b></span><span class="d">The whole system; <code>docker compose -f build/docker-compose.yml up -d --build</code>.</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 14 ============ -->
+<section id="ch14" class="chapter">
+<header>
+<small>Chapter 14</small>
+<h2>Testing and evidence</h2>
+<p class="oneline">Every claim in this book is backed by a test or a measurement: unit tests prove the logic under concurrency, and a custom load tester proves the system's behaviour under real traffic.</p>
+</header>
+
+<h3>Two kinds of tests</h3>
+<figure>
+<div class="plate" style="--mw:600px">
+<svg class="dg" viewBox="0 0 720 220" role="img" aria-label="Unit tests on the left check one component; system tests on the right check the whole running stack">
+<rect class="box" x="20" y="20" width="320" height="180" rx="12"/>
+<text x="180" y="50" text-anchor="middle" class="ttl">Unit and integration tests</text>
+<text x="40" y="82" class="sm">go test ./...</text>
+<text x="40" y="106" class="sm">one component + a real Redis</text>
+<text x="40" y="130" class="sm">seconds to run</text>
+<text x="40" y="154" class="sm">answer: is the logic right?</text>
+<text x="40" y="178" class="sm">skip cleanly if Redis is absent</text>
+<rect class="acc" x="380" y="20" width="320" height="180" rx="12"/>
+<text x="540" y="50" text-anchor="middle" class="ttl">System tests</text>
+<text x="400" y="82" class="sm">scripts/lb-test.sh, crash-replica.sh</text>
+<text x="400" y="106" class="sm">the whole stack in Docker</text>
+<text x="400" y="130" class="sm">minutes to run</text>
+<text x="400" y="154" class="sm">answer: does it hold up?</text>
+<text x="400" y="178" class="sm">numbers, not pass/fail</text>
+</svg>
+</div>
+<figcaption><b>Figure 14.1</b> Small tests prove correctness; big tests measure behaviour.</figcaption>
+</figure>
+
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Test</th><th>What it proves</th></tr></thead>
+<tbody>
+<tr><td data-l="Test"><code>TestConcurrentReservations_ZeroDoubleBooking</code></td><td data-l="Proves">100 goroutines fight for 10 tickets; exactly 10 succeed and stock ends at 0.</td></tr>
+<tr><td data-l="Test"><code>TestBurstThenDeny</code></td><td data-l="Proves">The rate limiter allows a burst of 20, then denies.</td></tr>
+<tr><td data-l="Test"><code>TestRefillOverTime</code></td><td data-l="Proves">Tokens come back at the configured rate.</td></tr>
+<tr><td data-l="Test"><code>TestSharedAcrossReplicas</code></td><td data-l="Proves">Two limiter instances (two "gateway replicas") share one budget through Redis.</td></tr>
+<tr><td data-l="Test"><code>TestClientIP</code></td><td data-l="Proves">The right IP is taken from <code>X-Forwarded-For</code>, and spoofed entries on the left are ignored.</td></tr>
+<tr><td data-l="Test"><code>TestShedsOverLimit</code>, <code>TestNeverExceedsLimit</code>, <code>TestZeroDisables</code></td><td data-l="Proves">The concurrency limiter sheds, never lets more than the limit in, and can be turned off.</td></tr>
+</tbody>
+</table>
+</div>
+<p>These tests use a <b>real Redis</b>, not a fake. The behaviour being tested (Lua atomicity, server-side time) only exists in real Redis, so a mock would test nothing. Run them with <code>go test -race</code>, and Go's race detector also checks for unsafe memory sharing between goroutines.</p>
+
+<h3>The load tester</h3>
+<p><code>tools/lbtest</code> is a small Go program written for this project. It runs inside the Docker network (via <code>scripts/lb-test.sh</code>) and calls Traefik directly, skipping the gateway so the inventory tier is measured on its own. Design points:</p>
+<ul>
+<li><b>Worker pool:</b> <code>-c</code> workers, <code>-n</code> requests in total. Each request uses a unique <code>X-User-ID</code>, so the one-per-user rule never gets in the way.</li>
+<li><b>Connection reuse:</b> every response body is read to the end so the connection can go back to the pool. Without that, the tester itself ran out of ports (Chapter 5).</li>
+<li><b>Goodput:</b> it reports successful responses per second and the p95 of <i>successful</i> responses only. A fast 503 must not count as much as a sold ticket.</li>
+<li><b>Per-replica counts:</b> it groups responses by <code>X-Served-By</code>, and puts responses with no header (Traefik's own 429s) under <code>(traefik)</code>.</li>
+</ul>
+
+<h3>The evidence, all in one place</h3>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Experiment</th><th>Result</th><th>Chapter</th></tr></thead>
+<tbody>
+<tr><td data-l="Experiment">800,000 requests for 600,000 tickets</td><td data-l="Result">exactly 600,000 × 202, 200,000 × 410; 8,148 req/s, p95 7ms</td><td data-l="Chapter">8</td></tr>
+<tr><td data-l="Experiment">Traffic split across 3 replicas</td><td data-l="Result">33.4% / 33.3% / 33.3%</td><td data-l="Chapter">4</td></tr>
+<tr><td data-l="Experiment">Sold-out traffic only</td><td data-l="Result">9,708 req/s (no Redis write, no Kafka message)</td><td data-l="Chapter">3</td></tr>
+<tr><td data-l="Experiment">Slow replica, round robin vs P2C</td><td data-l="Result">25% vs 1.5% of traffic</td><td data-l="Chapter">4</td></tr>
+<tr><td data-l="Experiment">Crash mid-load, no retry vs retry</td><td data-l="Result">282 vs 7 failed out of 100,000</td><td data-l="Chapter">11</td></tr>
+<tr><td data-l="Experiment">Load tester without vs with connection reuse</td><td data-l="Result">2,059 req/s and port exhaustion vs 8,454 req/s</td><td data-l="Chapter">5</td></tr>
+<tr><td data-l="Experiment">60 requests from one IP</td><td data-l="Result">about 23 allowed (burst 20 + refill)</td><td data-l="Chapter">6</td></tr>
+<tr><td data-l="Experiment">40 requests with spoofed X-Forwarded-For</td><td data-l="Result">20 allowed: spoofing didn't help</td><td data-l="Chapter">6</td></tr>
+<tr><td data-l="Experiment">Concurrency sweep, 1 → 800 workers</td><td data-l="Result">peak 9,562 req/s at 200; limits cost nothing up to the peak</td><td data-l="Chapter">10</td></tr>
+<tr><td data-l="Experiment">Adaptive vs fixed limit</td><td data-l="Result">fixed wins at every load tested</td><td data-l="Chapter">10</td></tr>
+</tbody>
+</table>
+</div>
+
+<figure class="wide">
+<img src="../images/lb-test-800k.png" alt="Terminal output of the 800,000-request load test showing 600,000 accepted and 200,000 sold out" style="border-radius:10px;border:1px solid var(--line);display:block;width:100%">
+<figcaption><b>Figure 14.2</b> The 800k-request run as it appeared in the terminal (from <code>docs/images/</code>).</figcaption>
+</figure>
+
+<div class="box sd"><b>System design link: measure, don't guess</b><p>Several decisions in this project were changed by measurement: the connection pool was added after port exhaustion, the limit was set to the measured peak of 200, and the adaptive limiter was removed after it measured worse. Write down the numbers, the setup, and the noise level (±10% here). An unmeasured "optimisation" is a guess.</p></div>
+<div class="box warn"><b>Watch out: one laptop is not production</b><p>The load generator, Traefik, Redis, Kafka and six service containers all shared one 12-core machine. The absolute numbers say more about the laptop than the design. The <i>relative</i> results (P2C vs round robin, retry vs none, limits vs none) carry over much better.</p></div>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">Unit and integration tests</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory_test.go</b><span class="ln">L15</span></span><span class="d">Zero double booking under 100 concurrent reservations.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">rate_limiter_test.go</b><span class="ln">L32–114</span></span><span class="d">The four rate-limiter tests.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">limiter</span>/<wbr></span><b class="nw">limiter_test.go</b><span class="ln">L29–104</span></span><span class="d">The three concurrency-limiter tests.</span></li>
+<li class="g">Load and failure tests</li>
+<li><span class="f"><span class="dir"><span class="nw">tools</span>/<wbr><span class="nw">lbtest</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L37–171</span></span><span class="d">Starts the workers, collects results, prints the report.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">tools</span>/<wbr><span class="nw">lbtest</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L181–188</span></span><span class="d">How p95 is computed.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">scripts</span>/<wbr></span><b class="nw">lb-test.sh</b></span><span class="d">Load-balancer strategy comparison.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">scripts</span>/<wbr></span><b class="nw">ratelimit-test.sh</b></span><span class="d">Rate-limit burst test.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">scripts</span>/<wbr></span><b class="nw">crash-replica.sh</b></span><span class="d">Crash under load.</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 15 ============ -->
+<section id="ch15" class="chapter">
+<header>
+<small>Chapter 15</small>
+<h2>What comes next</h2>
+<p class="oneline">The core path is built and measured; finishing the purchase, removing single points of failure and moving to Kubernetes are the steps that would turn it into a production system.</p>
+</header>
+
+<h3>Where the project is</h3>
+<figure class="wide">
+<div class="plate" style="--mw:760px">
+<svg class="dg" viewBox="0 0 980 200" role="img" aria-label="Roadmap: seven steps done, several next">
+<line class="grid" x1="30" y1="90" x2="950" y2="90"/>
+<g>
+<circle class="tok" cx="60" cy="90" r="11"/><text x="60" y="64" text-anchor="middle" class="sm">1</text><text x="60" y="122" text-anchor="middle" class="sm">workspace</text><text x="60" y="138" text-anchor="middle" class="sm">+ events</text>
+<circle class="tok" cx="160" cy="90" r="11"/><text x="160" y="64" text-anchor="middle" class="sm">2</text><text x="160" y="122" text-anchor="middle" class="sm">inventory</text>
+<circle class="tok" cx="260" cy="90" r="11"/><text x="260" y="64" text-anchor="middle" class="sm">3</text><text x="260" y="122" text-anchor="middle" class="sm">gateway</text>
+<circle class="tok" cx="360" cy="90" r="11"/><text x="360" y="64" text-anchor="middle" class="sm">4</text><text x="360" y="122" text-anchor="middle" class="sm">load</text><text x="360" y="138" text-anchor="middle" class="sm">balancing</text>
+<circle class="tok" cx="460" cy="90" r="11"/><text x="460" y="64" text-anchor="middle" class="sm">5</text><text x="460" y="122" text-anchor="middle" class="sm">shared rate</text><text x="460" y="138" text-anchor="middle" class="sm">limit</text>
+<circle class="tok" cx="560" cy="90" r="11"/><text x="560" y="64" text-anchor="middle" class="sm">6</text><text x="560" y="122" text-anchor="middle" class="sm">metrics</text>
+<circle class="tok" cx="660" cy="90" r="11"/><text x="660" y="64" text-anchor="middle" class="sm">7</text><text x="660" y="122" text-anchor="middle" class="sm">concurrency</text><text x="660" y="138" text-anchor="middle" class="sm">limits</text>
+</g>
+<g>
+<circle class="box" cx="760" cy="90" r="11" style="stroke-dasharray:3 3"/><text x="760" y="122" text-anchor="middle" class="sm">Kubernetes</text>
+<circle class="box" cx="860" cy="90" r="11" style="stroke-dasharray:3 3"/><text x="860" y="122" text-anchor="middle" class="sm">payments</text><text x="860" y="138" text-anchor="middle" class="sm">+ saga</text>
+<circle class="box" cx="940" cy="90" r="11" style="stroke-dasharray:3 3"/><text x="940" y="122" text-anchor="middle" class="sm">CI, IaC</text>
+</g>
+<text x="360" y="30" text-anchor="middle" class="tok b">done</text>
+<text x="850" y="30" text-anchor="middle" class="b">next</text>
+<line class="ln dash" x1="710" y1="20" x2="710" y2="170" style="stroke-dasharray:4 4"/>
+</svg>
+</div>
+<figcaption><b>Figure 15.1</b> Seven steps built and measured, each one a commit series you can read in the history.</figcaption>
+</figure>
+
+<h3>Next steps, and what each teaches</h3>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Step</th><th>What it adds</th><th>Concept</th></tr></thead>
+<tbody>
+<tr><td data-l="Step"><b>Kubernetes</b></td><td data-l="Adds">Deployments, Services, probes, ConfigMaps and Secrets, Ingress, autoscaling</td><td data-l="Concept">orchestration, declarative infrastructure</td></tr>
+<tr><td data-l="Step"><b>Canary releases</b></td><td data-l="Adds">10% of traffic to a new version, compare, then shift</td><td data-l="Concept">safe deployment, blast radius</td></tr>
+<tr><td data-l="Step"><b>Alerts and tracing</b></td><td data-l="Adds">"5xx above 1% for 2 min", OpenTelemetry traces across services</td><td data-l="Concept">SLOs, distributed tracing</td></tr>
+<tr><td data-l="Step"><b>Payment service</b></td><td data-l="Adds">Consumes <code>ticket.reserved</code>, PostgreSQL orders, idempotent by <code>order_id</code></td><td data-l="Concept">idempotent consumers, at-least-once delivery</td></tr>
+<tr><td data-l="Step"><b>Compensation</b></td><td data-l="Adds"><code>payment.failed</code> → stock +1</td><td data-l="Concept">saga pattern</td></tr>
+<tr><td data-l="Step"><b>Notification workers</b></td><td data-l="Adds">A worker pool sending mock emails</td><td data-l="Concept">consumer groups, worker pools</td></tr>
+<tr><td data-l="Step"><b>Retry and dead-letter topics</b></td><td data-l="Adds">Failed messages parked for inspection instead of blocking a partition</td><td data-l="Concept">poison messages</td></tr>
+<tr><td data-l="Step"><b>CI/CD and Terraform</b></td><td data-l="Adds">Lint, <code>go test -race</code>, <code>govulncheck</code>, image builds; cloud infrastructure as code</td><td data-l="Concept">automation, reproducibility</td></tr>
+<tr><td data-l="Step"><b>Final load test</b></td><td data-l="Adds">10,000 users, 100 tickets, exactly 100 paid orders</td><td data-l="Concept">end-to-end correctness</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>Known gaps, honestly listed</h3>
+<p>Collected from across the book. None of them matter for a learning project on a laptop; all of them matter in production.</p>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Gap</th><th>Risk</th><th>Fix</th><th>Ch.</th></tr></thead>
+<tbody>
+<tr><td data-l="Gap">Traefik, Redis and Kafka run once</td><td data-l="Risk">one crash stops everything</td><td data-l="Fix">replicas and failover</td><td data-l="Ch.">11</td></tr>
+<tr><td data-l="Gap">Expired holds don't return stock</td><td data-l="Risk">unpaid tickets are lost</td><td data-l="Fix">saga compensation or a sweeper</td><td data-l="Ch.">8</td></tr>
+<tr><td data-l="Gap"><code>ticket_count</code> ignored by the script</td><td data-l="Risk">4 tickets sold for 1 unit of stock</td><td data-l="Fix"><code>DECRBY</code> with a check</td><td data-l="Ch.">8</td></tr>
+<tr><td data-l="Gap">Kafka publish errors ignored</td><td data-l="Risk">holds with no event</td><td data-l="Fix">transactional outbox</td><td data-l="Ch.">9</td></tr>
+<tr><td data-l="Gap">No Redis timeout in inventory</td><td data-l="Risk">a slow Redis holds requests and limiter slots</td><td data-l="Fix"><code>ContextTimeoutEnabled</code> and a deadline</td><td data-l="Ch.">8</td></tr>
+<tr><td data-l="Gap">JWT secret in plain text</td><td data-l="Risk">anyone with the repo can mint tokens</td><td data-l="Fix">a secret store</td><td data-l="Ch.">5</td></tr>
+<tr><td data-l="Gap">Dashboards and data ports open</td><td data-l="Risk">anyone on the network can read or change data</td><td data-l="Fix">auth, private networks only</td><td data-l="Ch.">12</td></tr>
+<tr><td data-l="Gap">Rate limit is per IP only</td><td data-l="Risk">shared NATs blocked, botnets pass</td><td data-l="Fix">per-user limits, bot detection</td><td data-l="Ch.">6</td></tr>
+<tr><td data-l="Gap">No client backoff in lbtest</td><td data-l="Risk">rejections still burn CPU</td><td data-l="Fix">honour Retry-After, with jitter</td><td data-l="Ch.">10</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box idea"><b>In plain words</b><p>The hard, interesting part (never overselling under a flood, and staying up while pieces fail) is done and proven. What's left is mostly the rest of the shop: taking payment, sending the email, and making sure no single box can take the whole thing down.</p></div>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">Where each known gap would be fixed</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory.go</b><span class="ln">L19–42</span></span><span class="d"><code>ticket_count</code> ignored: the script always takes one.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr></span><b class="nw">inventory_handler.go</b><span class="ln">L70, 73</span></span><span class="d">Holds expire but stock is never returned: needs a release path.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr></span><b class="nw">inventory_handler.go</b><span class="ln">L105</span></span><span class="d">Kafka errors dropped: needs an outbox or a retry.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">kafka</span>/<wbr></span><b class="nw">producer.go</b><span class="ln">L41–50</span></span><span class="d">The async <code>Completion</code> callback is the only place delivery failures show up.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L30</span></span><span class="d">Inventory’s Redis client has no timeout (compare the gateway’s, lines 77–83).</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L235</span></span><span class="d">JWT secret in plain text.</span></li>
+</ul></aside>
+</section>

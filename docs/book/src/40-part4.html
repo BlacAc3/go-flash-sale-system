@@ -1,0 +1,362 @@
+
+<div class="part" id="part4">
+<small>Part IV</small>
+<h2>Staying alive under load</h2>
+<p>How the system refuses work it cannot finish quickly, keeps going when pieces die, and tells you what it is doing.</p>
+</div>
+
+<!-- ============ CHAPTER 10 ============ -->
+<section id="ch10" class="chapter">
+<header>
+<small>Chapter 10</small>
+<h2>Concurrency limits and Little's Law</h2>
+<p class="oneline">Past a certain point, accepting more simultaneous work doesn't produce more results, only more waiting; so the system caps work in progress at the measured peak and turns the rest away immediately.</p>
+</header>
+
+<h3>Rate limit vs concurrency limit</h3>
+<p>These sound alike but protect against different things:</p>
+<div class="scroll">
+<table>
+<thead><tr><th></th><th>Rate limit (Ch. 6)</th><th>Concurrency limit (this chapter)</th></tr></thead>
+<tbody>
+<tr><td><b>Counts</b></td><td>requests per second</td><td>requests in progress right now</td></tr>
+<tr><td><b>Per</b></td><td>one client IP</td><td>everyone together</td></tr>
+<tr><td><b>Stops</b></td><td>one client hogging the system</td><td>the system taking on more than it can finish</td></tr>
+<tr><td><b>Answer</b></td><td>429 + Retry-After</td><td>503 + Retry-After: 1 (replica), 429 (Traefik)</td></tr>
+</tbody>
+</table>
+</div>
+<p>A million different users each sending one request per second pass every rate limit, and can still bury the servers. Only a concurrency limit catches that.</p>
+
+<h3>The measurement that started it</h3>
+<p>The project ran a <b>load sweep</b>: 60,000 reservations per run, changing only the number of concurrent workers (simulated users who each send a request, wait for the answer, and send the next). The first sweep, before any limit existed, peaked at <b>9,562 req/s at 200 workers</b> (p95 37ms) and fell to 7,535 req/s at 800 (p95 169ms). Once the limits were built, the sweep was run again with them switched off and on. The charts show that second pair of runs:</p>
+
+<div class="legend"><span style="--c:var(--s2)">No limits</span><span style="--c:var(--s1)">With limits (67 per replica, ceiling 200)</span></div>
+<div class="charts">
+<div><p class="chart-t">Successful requests per second</p><div class="chart" id="chartTput"></div></div>
+<div><p class="chart-t">95th percentile latency of successful requests</p><div class="chart" id="chartP95"></div></div>
+</div>
+<p style="font-size:15px;color:var(--ink2);margin-top:8px">Workers on a doubling scale. Hover or tap a point for its value. Run-to-run noise on this laptop is about ±10%.</p>
+<details style="margin:0 0 1.4em"><summary style="cursor:pointer;color:var(--acc)">Show the numbers as a table</summary>
+<div class="scroll" style="margin-top:10px"><table id="sweepTable"></table></div>
+</details>
+
+<p>The curve has three zones, and they appear in almost every system:</p>
+<ol>
+<li><b>Under-used (1–50 workers).</b> More workers, much more throughput. The servers are mostly waiting for network round trips.</li>
+<li><b>Saturated (50–200).</b> Throughput creeps up, latency climbs fast. Extra requests mostly wait in line.</li>
+<li><b>Overloaded (400+).</b> Throughput <i>falls</i> and latency doubles with every doubling of workers. Extra requests only add waiting, and the work of managing them steals time from real work.</li>
+</ol>
+
+<h3>Little's Law</h3>
+<p>One small equation explains the whole curve. For any stable system:</p>
+<p style="font-size:26px;text-align:center;margin:1em 0;font-weight:300">L = λ × W</p>
+<p><b>L</b> is how many requests are inside the system at once, <b>λ</b> (lambda) is throughput, and <b>W</b> is how long each one takes. At the peak, 9,562 req/s × about 21ms ≈ <b>200 requests in flight</b>.</p>
+<figure>
+<div class="plate" style="--mw:600px">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Little's Law: a pipe where throughput is capped, so more items inside means each waits longer">
+<rect class="acc" x="150" y="70" width="380" height="90" rx="45"/>
+<g class="ta">
+<circle cx="200" cy="115" r="12"/><circle cx="240" cy="115" r="12"/><circle cx="280" cy="115" r="12"/><circle cx="320" cy="115" r="12"/><circle cx="360" cy="115" r="12"/><circle cx="400" cy="115" r="12"/><circle cx="440" cy="115" r="12"/><circle cx="480" cy="115" r="12"/>
+</g>
+<path class="lna" d="M60 115 H146" marker-end="url(#aa)"/><path class="lna" d="M534 115 H640" marker-end="url(#aa)"/>
+<text x="100" y="100" text-anchor="middle" class="sm">arrive</text>
+<text x="590" y="100" text-anchor="middle" class="sm">leave at λ</text>
+<text x="340" y="56" text-anchor="middle" class="b">L requests inside</text>
+<text x="340" y="190" text-anchor="middle">each spends W inside</text>
+<text x="360" y="218" text-anchor="middle" class="sm">If λ can't grow, every extra request inside must make W longer.</text>
+</svg>
+</div>
+<figcaption><b>Figure 10.1</b> Once throughput has hit its ceiling, concurrency and latency are the same thing seen from two sides.</figcaption>
+</figure>
+<p>That is why the limit is <b>200</b>: it is where throughput peaked. Allowing 400 in flight cannot produce more than ~9,500 req/s; it can only double the time each request spends waiting.</p>
+<div class="box idea"><b>In plain words</b><p>A supermarket with 4 tills serves about 4 customers a minute, however many are inside. Letting 200 people in instead of 20 doesn't sell more; it just makes the queue ten times longer. The sensible store limits how many come in at once.</p></div>
+
+<h3>Two layers of limits</h3>
+<figure>
+<div class="plate" style="--mw:620px">
+<svg class="dg" viewBox="0 0 760 250" role="img" aria-label="Traefik ceiling of 200 in front of three replicas each limited to 67">
+<rect class="acc" x="20" y="40" width="220" height="170" rx="12"/>
+<text x="130" y="70" text-anchor="middle" class="ttl">Traefik ceiling</text>
+<text x="130" y="100" text-anchor="middle" style="font-size:34px;font-weight:300">200</text>
+<text x="130" y="128" text-anchor="middle" class="sm">across all replicas</text>
+<text x="130" y="160" text-anchor="middle" class="sm">over it: 429 at once</text>
+<text x="130" y="182" text-anchor="middle" class="sm">grouped by Host header</text>
+<g>
+<rect class="box" x="330" y="20" width="250" height="60" rx="10"/><text x="455" y="46" text-anchor="middle" class="b">replica 1 · limit 67</text>
+<rect class="box" x="330" y="95" width="250" height="60" rx="10"/><text x="455" y="121" text-anchor="middle" class="b">replica 2 · limit 67</text>
+<rect class="box" x="330" y="170" width="250" height="60" rx="10"/><text x="455" y="196" text-anchor="middle" class="b">replica 3 · limit 67</text>
+<g class="ta"><rect x="350" y="58" width="150" height="8" rx="4"/><rect x="350" y="133" width="120" height="8" rx="4"/><rect x="350" y="208" width="170" height="8" rx="4"/></g>
+</g>
+<g class="ln"><path d="M240 100 L328 52" marker-end="url(#ai)"/><path d="M240 125 H328" marker-end="url(#ai)"/><path d="M240 150 L328 198" marker-end="url(#ai)"/></g>
+<text x="600" y="110" class="sm">3 × 67 = 201 ≈ 200</text>
+<text x="600" y="132" class="sm">over its own limit:</text>
+<text x="600" y="152" class="sm">503, Retry-After: 1</text>
+</svg>
+</div>
+<figcaption><b>Figure 10.2</b> A hard ceiling for the whole service plus a fair share per replica, so no single replica can be buried even if the balancer sends it too much.</figcaption>
+</figure>
+<ul>
+<li><b>Traefik's ceiling (200)</b> protects the service as a whole, however many gateways or replicas there are. Its counter is grouped by <code>requesthost</code>; the default (client IP) would give each gateway copy its own 200, which is why the gateway rewrites the Host header (Chapter 5).</li>
+<li><b>Each replica's limit (67)</b> protects that replica. It is set to 200 ÷ 3, so three full replicas together roughly match the ceiling.</li>
+</ul>
+
+<h3>The limiter code</h3>
+<p>The whole replica limiter is one atomic counter in <code>pkg/limiter/limiter.go</code>:</p>
+<pre><code><span class="k">func</span> (l *Limiter) Middleware(next http.Handler) http.Handler {
+    <span class="k">if</span> !l.Enabled() { <span class="k">return</span> next }        <span class="c">// CONCURRENCY_LIMIT=0 turns it off</span>
+    <span class="k">return</span> http.HandlerFunc(<span class="k">func</span>(w http.ResponseWriter, r *http.Request) {
+        <span class="c">// Increment first, then check. "Check, then increment" would let two</span>
+        <span class="c">// requests both see room for one and both get in.</span>
+        <span class="k">if</span> l.inflight.Add(1) &gt; l.limit {
+            l.inflight.Add(-1)
+            l.shed.Add(1)
+            w.Header().Set(<span class="s">"Retry-After"</span>, <span class="s">"1"</span>)
+            w.WriteHeader(http.StatusServiceUnavailable)   <span class="c">// 503</span>
+            <span class="k">return</span>
+        }
+        <span class="k">defer</span> l.inflight.Add(-1)
+        next.ServeHTTP(w, r)
+    })
+}</code></pre>
+<p>Notice the comment. "Check, then increment" is the read-then-write race from Chapter 1 again, this time between goroutines in one process. <code>atomic.Int64.Add</code> does the increment and returns the new value as one CPU instruction, so it cannot be split. The same idea, at three different scales: a CPU atomic here, a Lua script in Redis, and (later) a transaction in a database.</p>
+<p>The package has three tests: <code>TestShedsOverLimit</code>, <code>TestNeverExceedsLimit</code> (many goroutines hammer it and the observed maximum is checked) and <code>TestZeroDisables</code>.</p>
+
+<h3>Reject, don't queue</h3>
+<p>When the limit is full, why not hold the request in a queue until a slot frees? Because a queue <i>is</i> the overloaded zone. The request at the back waits for everyone ahead; by the time it is served the user may have given up and pressed "Buy" again, and now their retry is queued too. Rejecting at once:</p>
+<ul>
+<li>keeps latency low for the requests that <b>are</b> accepted,</li>
+<li>costs almost nothing (no Redis call, no Kafka message),</li>
+<li>tells the client clearly to back off for <code>Retry-After</code> seconds.</li>
+</ul>
+<div class="box sd"><b>System design link: load shedding and back-pressure</b><p><b>Load shedding</b> is deliberately dropping work you cannot finish in time, so the work you keep finishes quickly. <b>Back-pressure</b> is signalling upstream to slow down (here, <code>Retry-After</code>). Together they prevent <b>congestion collapse</b>, where a system works so hard on requests that will time out anyway that it completes almost none.</p></div>
+<div class="box warn"><b>Watch out: health checks bypass every limit</b><p><code>/healthz</code> is registered outside the limiter. A busy replica is still a healthy one. If its health checks were shed, Traefik would remove it, its traffic would move to the other two, they would fill up and fail their checks too, and the whole service would disappear. That chain reaction is a <b>cascading failure</b>, and this one line prevents it.</p></div>
+
+<h3>What the results actually taught</h3>
+<p>Up to 200 workers, the limits cost nothing: no request was rejected and throughput matched the unlimited run. At 400 and 800 workers, the ceiling rejected 12% and 20% of requests. But accepted requests at 800 workers still waited about 140ms at the 95th percentile, not far from the unlimited 181ms. Why didn't the cap fix latency?</p>
+<p>During an 800-worker run the replicas themselves reported a p95 of only <b>~8.5ms</b>. The waiting was happening somewhere else. Everything runs on one laptop: Traefik was using 170% of a CPU core, Redis 160%, Kafka 130%, and the host had 3–15% idle CPU with about 55 threads waiting to run. The queue was in the <b>operating system's run queue</b>, in front of the replicas.</p>
+<div class="box sd"><b>System design link: a limit only shortens queues behind it</b><p>Find where requests actually wait before you add a limit. Here the bottleneck was shared CPU, so limiting the replicas couldn't help much. On real infrastructure, with each component on its own machines, the replicas would more likely be the bottleneck and the limits would pay off. The general method is: <b>measure, find the queue, put the limit in front of it</b>.</p></div>
+
+<h3>The adaptive limiter that was removed</h3>
+<p>An earlier version tried an <b>adaptive</b> limit, using AIMD (additive increase, multiplicative decrease, the same idea as TCP congestion control): every 250ms, if latency had more than doubled, cut the limit by 10%; otherwise, raise it by 2. It sounded smarter. It measured worse:</p>
+<div class="scroll">
+<table>
+<thead><tr><th>Workers</th><th class="n">50</th><th class="n">100</th><th class="n">200</th><th class="n">400</th><th class="n">800</th></tr></thead>
+<tbody>
+<tr><td>Adaptive, ok/s</td><td class="n">7,584</td><td class="n">7,460</td><td class="n">7,610</td><td class="n">7,641</td><td class="n">6,296</td></tr>
+<tr><td>Adaptive, rejected</td><td class="n">5%</td><td class="n">18%</td><td class="n">17%</td><td class="n">20%</td><td class="n">29%</td></tr>
+<tr><td>Fixed, ok/s</td><td class="n"><b>7,121</b></td><td class="n"><b>8,054</b></td><td class="n"><b>9,259</b></td><td class="n"><b>7,741</b></td><td class="n"><b>7,724</b></td></tr>
+<tr><td>Fixed, rejected</td><td class="n">0</td><td class="n">0</td><td class="n">0</td><td class="n">12%</td><td class="n">20%</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li><b>Too jumpy.</b> An idle replica answers in under 1ms, so "twice as slow" was just 2ms, reached at only ~50 workers. The limit swung between 10 and 37 and rejected requests the fixed limit served fine.</li>
+<li><b>Wrong signal.</b> It watched latency inside the replica, but the queue was outside.</li>
+<li><b>Fooled by slowness.</b> The deliberately slow replica's limit went <i>up</i>, because a constant 200ms delay looks like a stable baseline, not queueing.</li>
+</ul>
+<p>Removing it and keeping a fixed, measured limit is a good engineering decision, and the commit history shows it: <code>6442e06 Replace adaptive concurrency limit with a fixed per-replica limit</code>. Simple and measured beats clever and unmeasured.</p>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">Layer 1: the shared ceiling (Traefik)</li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L143–144</span></span><span class="d"><code>inflightreq.amount=200</code>, counted per Host.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L40–44</span></span><span class="d">Why every request carries the same Host.</span></li>
+<li class="g">Layer 2: the per-replica limit (Go)</li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">limiter</span>/<wbr></span><b class="nw">limiter.go</b><span class="ln">L20–30</span></span><span class="d">The <code>Limiter</code>: an atomic counter and a fixed limit.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">limiter</span>/<wbr></span><b class="nw">limiter.go</b><span class="ln">L47–56</span></span><span class="d">Exports <code>inventory_inflight</code>, <code>inventory_limit</code> and <code>inventory_shed_total</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">limiter</span>/<wbr></span><b class="nw">limiter.go</b><span class="ln">L58–77</span></span><span class="d"><code>Middleware</code>: increment, then check (line 65), 503 + <code>Retry-After</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L48, 58–59</span></span><span class="d">Where the limit is set and where it sits in the chain.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L70–76</span></span><span class="d"><code>/healthz</code> kept outside the limiter.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L176–180</span></span><span class="d"><code>CONCURRENCY_LIMIT</code> (67 ≈ 200 ÷ 3).</span></li>
+<li class="g">Measuring it</li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">limiter</span>/<wbr></span><b class="nw">limiter_test.go</b><span class="ln">L29, 74, 104</span></span><span class="d">Sheds over the limit, never exceeds it under a race, 0 disables it.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">tools</span>/<wbr><span class="nw">lbtest</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L37–171</span></span><span class="d">The sweep tool: workers, total requests, status counts, p95.</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 11 ============ -->
+<section id="ch11" class="chapter">
+<header>
+<small>Chapter 11</small>
+<h2>Scaling, failure and self-healing</h2>
+<p class="oneline">Because the services hold no state, any copy can die or be added at any time; retries hide the deaths, Docker restarts the dead, and the remaining risk sits in the parts that exist only once.</p>
+</header>
+
+<h3>Vertical vs horizontal scaling</h3>
+<p><b>Vertical scaling</b> means a bigger machine. It is simple but has a ceiling and a single point of failure. <b>Horizontal scaling</b> means more machines (or containers) doing the same job. It has no hard ceiling and survives individual failures, but only works if the copies don't need to share memory.</p>
+<pre><code>cd build
+docker compose up -d --scale inventory-service=5   <span class="c"># 3 → 5 copies, no config change</span></code></pre>
+<p>Traefik notices the two new containers through Docker events, health-checks them, and starts sending them traffic. Prometheus finds them through Docker's DNS. Nothing else needs to change. That is the payoff of three earlier decisions: state in Redis (Ch. 8), stateless JWTs (Ch. 5), and label-based discovery (Ch. 4).</p>
+
+<h3>Failure, step by step</h3>
+<figure>
+<div class="plate" style="--mw:680px">
+<svg class="dg" viewBox="0 0 800 270" role="img" aria-label="Timeline of a replica crash: crash, retries absorb, health check removes, Docker restarts, health check adds back">
+<line class="grid" x1="30" y1="140" x2="780" y2="140"/>
+<g>
+<circle class="th" cx="80" cy="140" r="9"/><text x="80" y="115" text-anchor="middle" class="b">t = 0</text><text x="80" y="170" text-anchor="middle" class="sm">replica 2</text><text x="80" y="188" text-anchor="middle" class="sm">crashes</text>
+<circle class="ta" cx="230" cy="140" r="9"/><text x="230" y="115" text-anchor="middle" class="b">+ms</text><text x="230" y="170" text-anchor="middle" class="sm">connections fail,</text><text x="230" y="188" text-anchor="middle" class="sm">Traefik retries</text><text x="230" y="206" text-anchor="middle" class="sm">on replica 1 or 3</text>
+<circle class="ta" cx="400" cy="140" r="9"/><text x="400" y="115" text-anchor="middle" class="b">≤ 5s</text><text x="400" y="170" text-anchor="middle" class="sm">health check fails,</text><text x="400" y="188" text-anchor="middle" class="sm">removed from pool</text>
+<circle class="ta" cx="560" cy="140" r="9"/><text x="560" y="115" text-anchor="middle" class="b">seconds</text><text x="560" y="170" text-anchor="middle" class="sm">Docker restarts it</text><text x="560" y="188" text-anchor="middle" class="sm">(unless-stopped)</text>
+<circle class="tok" cx="720" cy="140" r="9"/><text x="720" y="115" text-anchor="middle" class="b">next check</text><text x="720" y="170" text-anchor="middle" class="sm">passes, back</text><text x="720" y="188" text-anchor="middle" class="sm">in the pool</text>
+</g>
+<rect class="hot" x="80" y="30" width="320" height="34" rx="6" opacity=".9"/><text x="240" y="52" text-anchor="middle" class="b">window where a request could fail</text>
+<text x="400" y="250" text-anchor="middle" class="sm">The user only sees an error if all 3 retry attempts land on dead replicas.</text>
+</svg>
+</div>
+<figcaption><b>Figure 11.1</b> Self-healing. Retries cover the gap between the crash and the health check noticing it.</figcaption>
+</figure>
+
+<p>The project tests this with <code>scripts/crash-replica.sh</code>, which calls <code>POST /debug/crash</code> on a replica in the middle of a 100,000-request load test:</p>
+<div class="bars" role="img" aria-label="Failed requests during a crash with and without retries">
+<div class="bar"><span>Without retries</span><i style="width:100%" class="h"></i><b>282 failed (99.7% ok)</b></div>
+<div class="bar"><span>With retries</span><i style="width:2.5%" class="a"></i><b>7 failed (99.993% ok)</b></div>
+</div>
+<p>A 40-fold reduction in errors from four lines of Traefik labels, made safe by the idempotent reservation script.</p>
+<div class="box sd"><b>System design link: availability "nines"</b><p>Availability is often quoted in nines. 99.9% ("three nines") allows about 43 minutes of failure a month; 99.99% allows about 4. Going from 99.7% to 99.993% success during a crash is the difference between "users notice" and "nobody notices". Each extra nine usually needs a new mechanism: redundancy, then retries, then multiple zones.</p></div>
+
+<h3>Single points of failure</h3>
+<p>Not everything here is redundant. These parts run exactly once:</p>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Part</th><th>If it dies</th><th>Production fix</th></tr></thead>
+<tbody>
+<tr><td data-l="Part"><b>Traefik</b></td><td data-l="If it dies">Nothing gets in. Total outage.</td><td data-l="Fix">Two or more instances behind a cloud load balancer or a shared virtual IP</td></tr>
+<tr><td data-l="Part"><b>Redis</b></td><td data-l="If it dies">No reservations (500s). Rate limiter fails open.</td><td data-l="Fix">Redis Sentinel or a managed Redis with a replica and automatic failover</td></tr>
+<tr><td data-l="Part"><b>Kafka</b></td><td data-l="If it dies">Reservations still work; events pile up in the writer's buffer, then are lost.</td><td data-l="Fix">3 brokers, replication factor 3, <code>min.insync.replicas=2</code></td></tr>
+</tbody>
+</table>
+</div>
+<div class="box warn"><b>Watch out: failover has its own risks</b><p>Redis replication is asynchronous. If the primary dies, the replica may be a few writes behind, and a promoted replica could have a stock count that is slightly too high. For stock, that means a small risk of overselling during failover. Systems that cannot accept that use a consensus-based store, or reconcile against a durable database afterwards.</p></div>
+
+<h3>Graceful degradation</h3>
+<p>Look at how each failure degrades instead of collapsing everything:</p>
+<ul>
+<li>Redis slow for the rate limiter → requests allowed (fail open), still protected by concurrency limits.</li>
+<li>Kafka down → reservations still succeed; the follow-up work is delayed.</li>
+<li>One replica slow → P2C sends it almost nothing.</li>
+<li>One replica dead → retries, then health checks, then restart.</li>
+<li>Too much traffic → fast 429/503 for some, normal service for the rest.</li>
+</ul>
+<p>A system that loses one feature at a time, instead of all of them at once, is said to <b>degrade gracefully</b>.</p>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L116–117</span></span><span class="d">How to scale: <code>--scale inventory-service=5</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L124–125, 212–213</span></span><span class="d"><code>replicas: 3</code> for each service.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L126–128, 214</span></span><span class="d"><code>restart: unless-stopped</code>: self-healing.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L145–152</span></span><span class="d">Retry on another replica when one doesn’t answer.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L160–161, 224–225</span></span><span class="d">Traefik health checks remove dead replicas within 5s.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L181–185</span></span><span class="d"><code>depends_on … service_healthy</code>: start order.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L60–69</span></span><span class="d">The crash switch used for the experiment.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">scripts</span>/<wbr></span><b class="nw">crash-replica.sh</b></span><span class="d">Kills one replica while traffic runs.</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 12 ============ -->
+<section id="ch12" class="chapter">
+<header>
+<small>Chapter 12</small>
+<h2>Observability</h2>
+<p class="oneline">Every component exposes numbers on an internal <code>/metrics</code> page; Prometheus collects them every 5 seconds and Grafana draws them, so you can see each replica's traffic, errors, latency and the stock draining in real time.</p>
+</header>
+
+<h3>The three pillars</h3>
+<p><b>Observability</b> means being able to answer "what is the system doing, and why?" from the outside. It usually rests on three kinds of data:</p>
+<ul>
+<li><b>Metrics</b>: numbers over time ("requests per second", "p95 latency"). Cheap, great for dashboards and alerts. <i>This project has these.</i></li>
+<li><b>Logs</b>: one line per event, with details. The services write structured JSON logs with Go's <code>slog</code>. <i>Basic.</i></li>
+<li><b>Traces</b>: the path of one request across services, with timing per hop. <i>On the roadmap.</i></li>
+</ul>
+
+<h3>How the pieces connect</h3>
+<figure>
+<div class="plate" style="--mw:640px">
+<svg class="dg" viewBox="0 0 780 290" role="img" aria-label="Prometheus pulls metrics from services, Traefik and the Redis exporter; Grafana queries Prometheus">
+<g>
+<rect class="box" x="20" y="20" width="200" height="46" rx="8"/><text x="120" y="48" text-anchor="middle">api-gateway × 3 :9091</text>
+<rect class="box" x="20" y="80" width="200" height="46" rx="8"/><text x="120" y="108" text-anchor="middle">inventory × 3 :9091</text>
+<rect class="box" x="20" y="140" width="200" height="46" rx="8"/><text x="120" y="168" text-anchor="middle">traefik :8080</text>
+<rect class="box" x="20" y="200" width="200" height="46" rx="8"/><text x="120" y="228" text-anchor="middle">redis-exporter :9121</text>
+</g>
+<rect class="okf" x="330" y="90" width="170" height="90" rx="12"/><text x="415" y="125" text-anchor="middle" class="ttl">Prometheus</text><text x="415" y="148" text-anchor="middle" class="sm">time-series store</text><text x="415" y="166" text-anchor="middle" class="sm">2 days kept</text>
+<rect class="okf" x="590" y="90" width="170" height="90" rx="12"/><text x="675" y="125" text-anchor="middle" class="ttl">Grafana</text><text x="675" y="148" text-anchor="middle" class="sm">dashboards</text><text x="675" y="166" text-anchor="middle" class="sm">PromQL queries</text>
+<g class="lnok"><path d="M328 115 L222 43" marker-end="url(#ao)"/><path d="M328 125 L222 103" marker-end="url(#ao)"/><path d="M328 145 L222 163" marker-end="url(#ao)"/><path d="M328 155 L222 223" marker-end="url(#ao)"/></g>
+<path class="lnok" d="M588 135 H502" marker-end="url(#ao)"/>
+<text x="275" y="270" text-anchor="middle" class="sm">GET /metrics every 5s (pull)</text>
+<text x="545" y="124" text-anchor="middle" class="sm">query</text>
+</svg>
+</div>
+<figcaption><b>Figure 12.1</b> Arrows point from the one asking. Prometheus <b>pulls</b>; the services never push anything.</figcaption>
+</figure>
+<div class="box sd"><b>System design link: pull vs push monitoring</b><p>In a <b>pull</b> model (Prometheus) the monitor fetches metrics from each target. A target that stops answering is immediately visible as <code>up == 0</code>, and a flood of metrics can't overwhelm the monitor because it controls the pace. In a <b>push</b> model (StatsD, many SaaS tools) services send metrics out, which suits short-lived jobs and firewalled targets better. Both are common.</p></div>
+
+<h3>Finding replicas without a list</h3>
+<p>Replica IPs change every restart, so they can't be written in a config file. Instead Prometheus asks Docker's built-in DNS:</p>
+<pre><code><span class="c"># build/monitoring/prometheus/prometheus.yml</span>
+- job_name: inventory-service
+  dns_sd_configs:
+    - names: [inventory-service, inventory-slow]
+      type: A
+      port: 9091
+      refresh_interval: 5s</code></pre>
+<p>Docker answers a lookup of <code>inventory-service</code> with the IP of <i>every</i> replica, so Prometheus scrapes each one separately and picks up new replicas within 5 seconds. This is DNS-based service discovery, the same idea as Traefik's, through a different channel.</p>
+
+<h3>The four metric types</h3>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Type</th><th>Behaves like</th><th>In this project</th></tr></thead>
+<tbody>
+<tr><td data-l="Type"><b>Counter</b></td><td data-l="Like">a car's odometer: only goes up</td><td data-l="Here"><code>http_requests_total</code>, <code>inventory_reservations_total</code>, <code>gateway_rate_limit_decisions_total</code></td></tr>
+<tr><td data-l="Type"><b>Gauge</b></td><td data-l="Like">a speedometer: up and down</td><td data-l="Here"><code>http_requests_in_flight</code>, <code>concurrency_limit</code>, <code>redis_key_value</code> (stock left)</td></tr>
+<tr><td data-l="Type"><b>Histogram</b></td><td data-l="Like">a tally of how many fell in each range</td><td data-l="Here"><code>http_request_duration_seconds</code>, buckets 1ms … 2.5s</td></tr>
+<tr><td data-l="Type"><b>Summary</b></td><td data-l="Like">pre-computed percentiles</td><td data-l="Here">not used: histograms can be combined across replicas, summaries can't</td></tr>
+</tbody>
+</table>
+</div>
+<p>You almost never look at a raw counter. You ask how fast it is growing. In PromQL, Prometheus's query language:</p>
+<pre><code><span class="c"># tickets sold per second, all replicas together</span>
+sum(rate(inventory_reservations_total{result="reserved"}[1m]))
+
+<span class="c"># 95th percentile latency per replica, estimated from histogram buckets</span>
+histogram_quantile(0.95,
+  sum by (replica, le) (rate(http_request_duration_seconds_bucket{route="reserve"}[1m])))
+
+<span class="c"># tickets left</span>
+redis_key_value{key="ticket:evt_123:stock"}</code></pre>
+
+<h3>Design choices in <code>pkg/metrics</code></h3>
+<p>All services share one small package so their metrics look the same. Its decisions are worth copying:</p>
+<ul>
+<li><b>A private registry.</b> Only metrics registered on purpose are exposed, never something a library registered globally.</li>
+<li><b>A <code>replica</code> label on everything</b>, set to the container hostname. It is the same ID as the <code>X-Served-By</code> header, so a slow response can be matched to its replica's graph.</li>
+<li><b>Fixed route names.</b> <code>Instrument("reserve")</code> takes a constant name, never the raw URL path.</li>
+<li><b>Pre-created label values.</b> <code>NewCounterVec</code> creates <code>reserved</code>, <code>sold_out</code> and the rest at 0 on startup, so <code>rate()</code> sees the very first increment.</li>
+<li><b>A separate port (9091).</b> Traefik routes only the main ports, so <code>/metrics</code> is never public.</li>
+</ul>
+<div class="box warn"><b>Watch out: label cardinality</b><p>Every unique combination of label values creates a separate time series that Prometheus stores and indexes. Labelling by route name gives a handful. Labelling by URL path, user ID or order ID could give millions and bring Prometheus down. That is called a <b>cardinality explosion</b>, and the fixed route name in <code>Instrument</code> exists to prevent it.</p></div>
+
+<h3>The dashboard</h3>
+<p>Grafana is provisioned from files: the Prometheus data source and the "Flash Sale" dashboard exist on first start with no clicking. The dashboard JSON is generated by <code>build/monitoring/grafana/generate_dashboard.py</code>, so it can be reviewed and changed as code. It shows traffic and status codes per replica, latency percentiles, rate-limit decisions, sheds, Kafka delivery, replica health (<code>traefik_service_server_up</code>) and stock left.</p>
+<div class="box warn"><b>Watch out: dev-only access</b><p>Grafana runs with anonymous admin access, and Prometheus has no login. Both are bound to <code>127.0.0.1</code> so only your own machine can reach them. The Traefik dashboard (<code>:8090</code>) and Kafka UI (<code>:8082</code>) are not bound that way, and neither are Redis (<code>6379</code>) and Kafka (<code>9092</code>, <code>29092</code>), which are published for local tools. On a shared network, anyone who can reach the machine can reach them.</p></div>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">Logs</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L21–22</span></span><span class="d">and the same lines in the inventory service: JSON logs with <code>slog</code>.</span></li>
+<li class="g">Metrics in the code</li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">metrics</span>/<wbr></span><b class="nw">metrics.go</b><span class="ln">L25–37</span></span><span class="d">The shared registry and the three HTTP metrics.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">metrics</span>/<wbr></span><b class="nw">metrics.go</b><span class="ln">L39–66</span></span><span class="d"><code>init</code>: adds the <code>replica</code> label and the histogram buckets.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">metrics</span>/<wbr></span><b class="nw">metrics.go</b><span class="ln">L73–84</span></span><span class="d"><code>Instrument</code>: counter, duration and in-flight around any handler.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">metrics</span>/<wbr></span><b class="nw">metrics.go</b><span class="ln">L89–108</span></span><span class="d">Helpers for business counters and gauges.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">metrics</span>/<wbr></span><b class="nw">metrics.go</b><span class="ln">L115–124</span></span><span class="d"><code>Serve</code>: <code>/metrics</code> on its own port.</span></li>
+<li class="g">Collection and dashboards</li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr><span class="nw">monitoring</span>/<wbr><span class="nw">prometheus</span>/<wbr></span><b class="nw">prometheus.yml</b><span class="ln">L8</span></span><span class="d"><code>scrape_interval: 5s</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr><span class="nw">monitoring</span>/<wbr><span class="nw">prometheus</span>/<wbr></span><b class="nw">prometheus.yml</b><span class="ln">L16–27</span></span><span class="d"><code>dns_sd_configs</code>: finds every replica by asking Docker’s DNS.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr><span class="nw">monitoring</span>/<wbr><span class="nw">prometheus</span>/<wbr></span><b class="nw">prometheus.yml</b><span class="ln">L32–39</span></span><span class="d">Traefik and Redis (via the exporter) targets.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L263–327</span></span><span class="d">The exporter, Prometheus and Grafana containers.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr><span class="nw">monitoring</span>/<wbr><span class="nw">grafana</span>/<wbr></span><b class="nw">generate_dashboard.py</b></span><span class="d">Generates the dashboard JSON from code.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr><span class="nw">monitoring</span>/<wbr><span class="nw">grafana</span>/<wbr><span class="nw">provisioning</span>/<wbr></span><b class="nw"></b></span><span class="d">Loads the data source and dashboard on startup.</span></li>
+</ul></aside>
+</section>

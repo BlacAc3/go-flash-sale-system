@@ -1,0 +1,338 @@
+
+<div class="part" id="part3">
+<small>Part III</small>
+<h2>The heart</h2>
+<p>The service that actually hands out tickets, the Redis script that makes it impossible to oversell, and the event log that tells the rest of the world.</p>
+</div>
+
+<!-- ============ CHAPTER 7 ============ -->
+<section id="ch7" class="chapter">
+<header>
+<small>Chapter 7</small>
+<h2>The inventory service</h2>
+<p class="oneline">The inventory service is deliberately simple: validate, ask Redis to reserve, publish an event, reply; all the hard guarantees are pushed into Redis and Kafka.</p>
+</header>
+
+<h3>The handler chain</h3>
+<p>The inventory service uses Go's standard <code>http.ServeMux</code>, with no web framework. Its reservation route is wrapped like this, outermost first:</p>
+<pre><code>mux.Handle(<span class="s">"/api/v1/tickets/reserve"</span>, metrics.Instrument(<span class="s">"reserve"</span>)(
+    lim.Middleware(withDelay(delay, http.HandlerFunc(invHandler.ReserveTicket)))))</code></pre>
+
+<figure>
+<div class="plate" style="--mw:640px">
+<svg class="dg" viewBox="0 0 780 150" role="img" aria-label="Inventory handler chain from metrics to handler">
+<g>
+<rect class="okf" x="10" y="40" width="150" height="70" rx="10"/><text x="85" y="70" text-anchor="middle" class="b">Instrument</text><text x="85" y="90" text-anchor="middle" class="sm">count everything</text>
+<rect class="hot" x="200" y="40" width="150" height="70" rx="10"/><text x="275" y="70" text-anchor="middle" class="b">Limiter</text><text x="275" y="90" text-anchor="middle" class="sm">≤ 67 at once</text>
+<rect class="box" x="390" y="40" width="150" height="70" rx="10"/><text x="465" y="70" text-anchor="middle" class="b">withDelay</text><text x="465" y="90" text-anchor="middle" class="sm">0ms, or 200 in demo</text>
+<rect class="acc" x="580" y="40" width="190" height="70" rx="10"/><text x="675" y="70" text-anchor="middle" class="b">ReserveTicket</text><text x="675" y="90" text-anchor="middle" class="sm">the real work</text>
+</g>
+<g class="ln"><path d="M160 75 H198" marker-end="url(#ai)"/><path d="M350 75 H388" marker-end="url(#ai)"/><path d="M540 75 H578" marker-end="url(#ai)"/></g>
+<text x="275" y="134" text-anchor="middle" class="sm th">503 when full</text>
+<text x="10" y="24" class="sm">servedBy wraps the whole mux: every response gets X-Served-By</text>
+</svg>
+</div>
+<figcaption><b>Figure 7.1</b> The delay sits <i>inside</i> the limiter, so a slow replica uses up its own limit, exactly as real slowness would.</figcaption>
+</figure>
+
+<h3>The handler, step by step</h3>
+<p>Here is <code>ReserveTicket</code> from <code>internal/handler/inventory_handler.go</code>, lightly trimmed:</p>
+<pre><code><span class="k">func</span> (h *InventoryHandler) ReserveTicket(w http.ResponseWriter, r *http.Request) {
+    <span class="k">if</span> r.Method != http.MethodPost { <span class="c">/* 405 */</span> }
+
+    userID := r.Header.Get(<span class="s">"X-User-ID"</span>)          <span class="c">// set by the gateway</span>
+    <span class="k">if</span> userID == <span class="s">""</span> { <span class="c">/* 400 */</span> }
+
+    <span class="k">var</span> req ReserveRequest                          <span class="c">// event_id, ticket_count, amount_cents</span>
+    <span class="k">if</span> err := json.NewDecoder(r.Body).Decode(&amp;req); err != nil { <span class="c">/* 400 */</span> }
+
+    orderID := <span class="s">"ord_"</span> + uuid.New().String()
+    ttlSeconds := int64(600)                         <span class="c">// hold for 10 minutes</span>
+
+    <span class="c">// 1. Atomic reservation in Redis</span>
+    err := h.repo.ReserveTicket(r.Context(), req.EventID, userID, orderID, 600*time.Second)
+    <span class="c">//    ErrSoldOut → 410, ErrAlreadyReserved → 409, anything else → 500</span>
+
+    <span class="c">// 2. Build the event</span>
+    event := events.NewTicketReservedEvent(orderID, userID, req.EventID,
+                                           req.TicketCount, req.AmountCents, ttlSeconds)
+    <span class="c">// 3. Hand it to Kafka (asynchronous)</span>
+    _ = h.producer.PublishTicketReserved(r.Context(), event)
+
+    <span class="c">// 4. 202 Accepted</span>
+    json.NewEncoder(w).Encode(ReserveResponse{orderID, <span class="s">"PENDING_PAYMENT"</span>, event.Data.ExpiresAt})
+}</code></pre>
+
+<h3>Design choices worth noticing</h3>
+<h4>The order ID is made before the reservation</h4>
+<p>The handler generates a random UUID first and passes it into Redis, where it is stored as the value of the user's hold. Because the ID comes from the service and not from a database sequence, any replica can create IDs without coordinating with the others. UUIDv4s are random enough that collisions are not a practical concern.</p>
+<h4>Dependencies are interfaces</h4>
+<p>The handler holds an <code>InventoryRepository</code> and an <code>EventProducer</code>, both Go interfaces, not concrete Redis or Kafka types. Tests can swap in fakes, and the storage could change later without touching the handler. This is the <b>repository pattern</b> plus <b>dependency injection</b>, done in the plain Go way: pass things into the constructor.</p>
+<h4>Business metrics, not just HTTP metrics</h4>
+<p>A 409 and a 410 are both "client errors" to HTTP, but they mean very different things to the business. The handler counts <code>inventory_reservations_total{result=…}</code> with four named outcomes: <code>reserved</code>, <code>sold_out</code>, <code>already_reserved</code>, <code>error</code>. A dashboard can then show "tickets sold per second" directly.</p>
+
+<h3>Statelessness, again</h3>
+<p>Look at what the service keeps between requests: a Redis client, a Kafka writer, a limiter counter. No stock, no orders, no users. If a replica dies, nothing is lost. If you start ten more, they are immediately useful. This is the single property that makes everything in Chapter 11 possible.</p>
+
+<h3>Chaos mode</h3>
+<p>With <code>CHAOS_ENABLED=true</code> (set in the dev compose file), the service registers <code>POST /debug/crash</code>, which calls <code>os.Exit(2)</code>: an instant, ungraceful death, just like a real crash. Traefik only routes <code>/api/v1/tickets</code>, so this endpoint is reachable only from inside the Docker network. <code>scripts/crash-replica.sh</code> uses it to test failover under load (Chapter 11).</p>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">Wiring (cmd/main.go)</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L24–38</span></span><span class="d">Settings, then Redis client → repository, Kafka producer, handler.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L44</span></span><span class="d"><code>ARTIFICIAL_DELAY_MS</code>: the slow-replica switch.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L48</span></span><span class="d">The per-replica concurrency limiter (default 67).</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L58–59</span></span><span class="d">The handler chain: metrics → limiter → delay → <code>ReserveTicket</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L60–69</span></span><span class="d">Chaos mode: <code>POST /debug/crash</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L73–76</span></span><span class="d"><code>/healthz</code>, outside the limiter.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L93–99</span></span><span class="d"><code>servedBy</code>: adds <code>X-Served-By</code> to every response.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L102–113</span></span><span class="d"><code>withDelay</code>: the context-aware sleep.</span></li>
+<li class="g">The handler</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr></span><b class="nw">inventory_handler.go</b><span class="ln">L19–24</span></span><span class="d">The business metric <code>inventory_reservations_total{result}</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr></span><b class="nw">inventory_handler.go</b><span class="ln">L26–36</span></span><span class="d">Request and response shapes.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr></span><b class="nw">inventory_handler.go</b><span class="ln">L38–48</span></span><span class="d">The handler depends on two interfaces, not on Redis or Kafka directly.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr></span><b class="nw">inventory_handler.go</b><span class="ln">L50–117</span></span><span class="d"><code>ReserveTicket</code>: validate, make the order ID, reserve, publish, reply 202.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">scripts</span>/<wbr></span><b class="nw">crash-replica.sh</b></span><span class="d">Kills a replica mid-traffic.</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 8 ============ -->
+<section id="ch8" class="chapter">
+<header>
+<small>Chapter 8</small>
+<h2>Redis and the atomic reservation</h2>
+<p class="oneline">A twelve-line Lua script, run inside Redis where nothing can interrupt it, is the entire reason the system never oversells.</p>
+</header>
+
+<h3>What Redis is, briefly</h3>
+<p><b>Redis</b> is an in-memory data store. Data lives in RAM, so reads and writes take microseconds. It is often described as a "cache", but here it is the <b>source of truth</b> for stock. Two properties make it a good fit:</p>
+<ul>
+<li><b>It is single-threaded for commands.</b> Redis executes one command at a time, one after another. There is never a moment where two commands interleave on the same data.</li>
+<li><b>It can run Lua scripts</b>, and a script counts as one command. Everything inside it happens with nothing else running in between.</li>
+</ul>
+<div class="box idea"><b>In plain words</b><p>Redis is a cashier with one queue who never serves two people at once. A Lua script is a whole shopping list the cashier handles in one go, start to finish, before looking up at the next person.</p></div>
+
+<h3>The data</h3>
+<p>For each event there is one stock counter, and for each user who has reserved there is one hold:</p>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Key</th><th>Value</th><th>Lifetime</th></tr></thead>
+<tbody>
+<tr><td data-l="Key"><code>ticket:evt_123:stock</code></td><td data-l="Value">tickets left, e.g. <code>599873</code></td><td data-l="Lifetime">forever (set by <code>seed-stock.sh</code>)</td></tr>
+<tr><td data-l="Key"><code>ticket:evt_123:lock:user-1</code></td><td data-l="Value">the order ID, e.g. <code>ord_6f1e…</code></td><td data-l="Lifetime">600 seconds</td></tr>
+<tr><td data-l="Key"><code>ratelimit:ip:203.0.113.7</code></td><td data-l="Value">hash <code>{tokens, ts}</code></td><td data-l="Lifetime">3 seconds after last use</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>The reservation script</h3>
+<pre><code><span class="k">local</span> stock_key     = KEYS[1]        <span class="c">-- ticket:&lt;event&gt;:stock</span>
+<span class="k">local</span> user_lock_key = KEYS[2]        <span class="c">-- ticket:&lt;event&gt;:lock:&lt;user&gt;</span>
+<span class="k">local</span> order_id      = ARGV[1]
+<span class="k">local</span> ttl_seconds   = ARGV[2]
+
+<span class="c">-- 1. Does this user already hold a reservation?</span>
+<span class="k">if</span> redis.call(<span class="s">"EXISTS"</span>, user_lock_key) == 1 <span class="k">then</span>
+    <span class="k">return</span> -1
+<span class="k">end</span>
+
+<span class="c">-- 2. Is there stock?</span>
+<span class="k">local</span> stock = tonumber(redis.call(<span class="s">"GET"</span>, stock_key) <span class="k">or</span> <span class="s">"0"</span>)
+<span class="k">if</span> stock &lt;= 0 <span class="k">then</span>
+    <span class="k">return</span> 0
+<span class="k">end</span>
+
+<span class="c">-- 3. Take one and record the hold</span>
+redis.call(<span class="s">"DECR"</span>, stock_key)
+redis.call(<span class="s">"SET"</span>, user_lock_key, order_id, <span class="s">"EX"</span>, ttl_seconds)
+<span class="k">return</span> 1</code></pre>
+
+<figure>
+<div class="plate" style="--mw:620px">
+<svg class="dg" viewBox="0 0 740 330" role="img" aria-label="Flowchart of the reservation script with three outcomes">
+<rect class="acc" x="270" y="10" width="200" height="40" rx="20"/><text x="370" y="36" text-anchor="middle" class="b">script starts</text>
+<path class="ln" d="M370 50 V78" marker-end="url(#ai)"/>
+<path class="box" d="M370 80 L470 120 L370 160 L270 120Z"/><text x="370" y="116" text-anchor="middle" class="b">hold exists</text><text x="370" y="134" text-anchor="middle" class="b">for user?</text>
+<path class="lnh" d="M270 120 H160" marker-end="url(#ah)"/><text x="215" y="110" text-anchor="middle" class="sm">yes</text>
+<rect class="hot" x="20" y="98" width="138" height="44" rx="8"/><text x="89" y="118" text-anchor="middle" class="b">return −1</text><text x="89" y="135" text-anchor="middle" class="sm">→ 409 Conflict</text>
+<path class="ln" d="M370 160 V188" marker-end="url(#ai)"/><text x="384" y="180" class="sm">no</text>
+<path class="box" d="M370 190 L470 230 L370 270 L270 230Z"/><text x="370" y="226" text-anchor="middle" class="b">stock</text><text x="370" y="244" text-anchor="middle" class="b">&gt; 0 ?</text>
+<path class="lnh" d="M270 230 H160" marker-end="url(#ah)"/><text x="215" y="220" text-anchor="middle" class="sm">no</text>
+<rect class="hot" x="20" y="208" width="138" height="44" rx="8"/><text x="89" y="228" text-anchor="middle" class="b">return 0</text><text x="89" y="245" text-anchor="middle" class="sm">→ 410 Gone</text>
+<path class="lnok" d="M470 230 H548" marker-end="url(#ao)"/><text x="508" y="220" text-anchor="middle" class="sm">yes</text>
+<rect class="okf" x="550" y="190" width="180" height="80" rx="8"/><text x="640" y="214" text-anchor="middle" class="b">DECR stock</text><text x="640" y="234" text-anchor="middle" class="b">SET hold EX 600</text><text x="640" y="256" text-anchor="middle" class="sm">return 1 → 202</text>
+<text x="370" y="310" text-anchor="middle" class="sm">Nothing else can run in Redis between the first line and the last.</text>
+</svg>
+</div>
+<figcaption><b>Figure 8.1</b> Three exits, one atomic step. The Go code maps the return values to <code>ErrAlreadyReserved</code>, <code>ErrSoldOut</code> or success.</figcaption>
+</figure>
+
+<h3>Replaying the race</h3>
+<p>Go back to Figure 1.2: two buyers, one ticket. With the script, the two requests reach Redis as two separate script calls. Redis runs one to completion, then the other:</p>
+<figure>
+<div class="plate" style="--mw:600px">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Two scripts run one after another; the second sees zero stock">
+<line class="grid" x1="40" y1="100" x2="700" y2="100"/>
+<text x="40" y="130" class="sm">Redis timeline →</text>
+<rect class="okf" x="60" y="70" width="260" height="60" rx="8"/><text x="190" y="96" text-anchor="middle" class="b">A's script</text><text x="190" y="116" text-anchor="middle" class="sm">stock 1 → 0, return 1</text>
+<rect class="hot" x="340" y="70" width="260" height="60" rx="8"/><text x="470" y="96" text-anchor="middle" class="b">B's script</text><text x="470" y="116" text-anchor="middle" class="sm">stock is 0, return 0</text>
+<text x="190" y="40" text-anchor="middle" class="tok b">A: 202 Accepted</text>
+<text x="470" y="40" text-anchor="middle" class="th b">B: 410 Gone</text>
+<text x="370" y="175" text-anchor="middle">There is no "between" for B to sneak into.</text>
+</svg>
+</div>
+<figcaption><b>Figure 8.2</b> Serialised execution. B waits for microseconds, then sees the true stock.</figcaption>
+</figure>
+<p>The proof is in the big test: <b>800,000 requests</b>, each from a different user, against <b>600,000 tickets</b>. Result: exactly 600,000 × 202 and 200,000 × 410. Final stock: 0, not −3 or −1,200.</p>
+
+<h3>Idempotency: one hold per user</h3>
+<p>The first check in the script, <code>EXISTS user_lock_key</code>, does two jobs. It is a business rule (one active reservation per user per event), and it is what makes <b>retries safe</b>. Suppose Traefik sends Sam's request to replica 2, replica 2 runs the script, and then crashes before replying. Traefik retries on replica 3. The script sees Sam's hold already exists and returns −1. Sam gets 409 instead of a second ticket. The repeat is harmless.</p>
+<div class="box sd"><b>System design link: idempotency</b><p>An operation is <b>idempotent</b> if doing it many times has the same effect as doing it once. Networks lose replies, so clients and proxies retry, and every write that might be retried should be idempotent. Common techniques: a natural key (as here: event + user), or a client-supplied <b>idempotency key</b> that the server remembers. Payment APIs such as Stripe require one on every charge.</p></div>
+
+<h3>The 10-minute hold</h3>
+<p>The hold key is set with <code>EX 600</code>: Redis deletes it automatically after 10 minutes. This models what real ticket sites do: your seat is held while you pay. The response's <code>expires_at</code> tells the client the deadline.</p>
+<div class="box warn"><b>Watch out: when the hold expires, the ticket does not come back yet</b><p>Expiry deletes the <i>hold</i>, but the stock counter was already decremented. With no payment service yet, an unpaid ticket is simply gone. The planned fix is a <b>saga</b> (Chapter 9): when payment fails or times out, a compensating step adds the ticket back to stock and removes the hold.</p></div>
+<div class="box warn"><b>Watch out: <code>ticket_count</code> is not used for stock</b><p>The request carries <code>ticket_count</code>, and it is copied into the Kafka event, but the script always does <code>DECR</code> (minus one) and checks <code>stock &lt;= 0</code>. A request for 4 tickets takes 1 from stock. Fixing it means passing the count to the script, checking <code>stock &gt;= count</code>, and using <code>DECRBY</code>. It is a good first exercise if you want to change the code.</p></div>
+
+<h3>Why not a SQL database?</h3>
+<p>A relational database can do this too, with <code>UPDATE stock SET n = n - 1 WHERE event = ? AND n &gt; 0</code> inside a transaction. It would be durable and familiar. But every such update takes a row lock on the same row, and at thousands of updates per second on one hot row, the lock becomes the bottleneck. Redis does the same logical work in memory with no lock management, in microseconds.</p>
+<p>The cost is durability. Redis here runs with <code>--appendonly yes</code>: every write is appended to a file on disk (the <b>AOF</b>), so a restart replays it. By default the file is flushed to disk once per second, so a hard crash can lose up to about a second of writes. For a hold that will be confirmed by payment later, that is an acceptable trade.</p>
+<div class="box sd"><b>System design link: hot keys</b><p>All 600,000 reservations hit one key, <code>ticket:evt_123:stock</code>. In a Redis Cluster that key lives on one shard, so one CPU core handles every purchase for that event. This is the <b>hot key</b> problem. It is fine at ~10k ops/s (Redis can do far more), but at larger scale you would split the stock into several counters ("buckets" of 1,000 tickets each) on different shards.</p></div>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory.go</b><span class="ln">L12–16</span></span><span class="d">The three errors the rest of the code understands.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory.go</b><span class="ln">L19–42</span></span><span class="d"><code>reserveStockLua</code>: the whole atomic reservation.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory.go</b><span class="ln">L44–48</span></span><span class="d">The <code>InventoryRepository</code> interface.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory.go</b><span class="ln">L55–60</span></span><span class="d"><code>redis.NewScript</code>: sends the script once, then calls it by its SHA.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory.go</b><span class="ln">L62–70</span></span><span class="d"><code>SetStock</code> and <code>GetStock</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory.go</b><span class="ln">L72–94</span></span><span class="d"><code>ReserveTicket</code>: runs the script and maps 1 / 0 / −1 to success, sold out, already reserved.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L13–27</span></span><span class="d">The Redis container, with <code>--appendonly yes</code> on line 16.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">scripts</span>/<wbr></span><b class="nw">seed-stock.sh</b></span><span class="d">Sets the starting stock for an event.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr></span><b class="nw">redis_inventory_test.go</b><span class="ln">L15</span></span><span class="d">The 100-goroutine race test against a real Redis.</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 9 ============ -->
+<section id="ch9" class="chapter">
+<header>
+<small>Chapter 9</small>
+<h2>Kafka and events</h2>
+<p class="oneline">After a reservation, the service writes a "ticket reserved" fact to Kafka and replies without waiting; payment, email and analytics can read that fact later, at their own pace, without the inventory service knowing they exist.</p>
+</header>
+
+<h3>Why not just call the payment service?</h3>
+<p>Imagine inventory called payments, then email, then analytics, one after another, before replying. Three problems:</p>
+<ul>
+<li><b>Slow:</b> the user waits for all of them.</li>
+<li><b>Fragile:</b> if email is down, does the reservation fail?</li>
+<li><b>Coupled:</b> adding a new consumer (fraud checks, say) means changing and redeploying inventory.</li>
+</ul>
+<p>Instead, inventory announces a fact, <i>"order X reserved 2 tickets for user Y"</i>, and moves on. Anyone interested listens. This is <b>event-driven architecture</b>.</p>
+
+<figure>
+<div class="plate" style="--mw:640px">
+<svg class="dg" viewBox="0 0 760 290" role="img" aria-label="Inventory writes to a Kafka topic with partitions; future consumers read independently">
+<rect class="acc" x="20" y="110" width="140" height="70" rx="10"/><text x="90" y="140" text-anchor="middle" class="b">inventory</text><text x="90" y="160" text-anchor="middle" class="sm">producer</text>
+<path class="lna" d="M160 145 H218" marker-end="url(#aa)"/>
+<rect class="box" x="220" y="30" width="330" height="230" rx="12"/>
+<text x="385" y="56" text-anchor="middle" class="ttl">topic: ticket.reserved</text>
+<g>
+<text x="240" y="96" class="sm">partition 0</text>
+<g class="ta"><rect x="320" y="82" width="34" height="22" rx="3"/><rect x="358" y="82" width="34" height="22" rx="3"/><rect x="396" y="82" width="34" height="22" rx="3"/><rect x="434" y="82" width="34" height="22" rx="3"/></g>
+<text x="240" y="156" class="sm">partition 1</text>
+<g class="ta"><rect x="320" y="142" width="34" height="22" rx="3"/><rect x="358" y="142" width="34" height="22" rx="3"/></g>
+<text x="240" y="216" class="sm">partition 2</text>
+<g class="ta"><rect x="320" y="202" width="34" height="22" rx="3"/><rect x="358" y="202" width="34" height="22" rx="3"/><rect x="396" y="202" width="34" height="22" rx="3"/></g>
+<text x="385" y="248" text-anchor="middle" class="sm">append-only, ordered within a partition</text>
+</g>
+<g>
+<rect class="box dash" x="600" y="40" width="150" height="50" rx="10" style="stroke-dasharray:5 4"/><text x="675" y="70" text-anchor="middle">payment (planned)</text>
+<rect class="box dash" x="600" y="120" width="150" height="50" rx="10" style="stroke-dasharray:5 4"/><text x="675" y="150" text-anchor="middle">notification (planned)</text>
+<rect class="box" x="600" y="200" width="150" height="50" rx="10"/><text x="675" y="230" text-anchor="middle">Kafka UI :8082</text>
+</g>
+<g class="ln dash"><path d="M550 95 H598" marker-end="url(#ai)"/><path d="M550 150 H598" marker-end="url(#ai)"/></g>
+<path class="ln" d="M550 220 H598" marker-end="url(#ai)"/>
+<text x="90" y="210" text-anchor="middle" class="sm">doesn't know</text>
+<text x="90" y="228" text-anchor="middle" class="sm">who reads</text>
+</svg>
+</div>
+<figcaption><b>Figure 9.1</b> Kafka decouples the writer from the readers. Each reader keeps its own position (offset) in the log, so a slow reader never slows the writer or the other readers.</figcaption>
+</figure>
+
+<h3>What Kafka is</h3>
+<p><b>Apache Kafka</b> is a distributed, durable, append-only log. Producers append messages to a <b>topic</b>. A topic is split into <b>partitions</b>; each partition is an ordered sequence. Consumers read from a position (<b>offset</b>) and move forward. Messages are not deleted when read; they stay for a configured time, so a new consumer can start from the beginning and replay history.</p>
+<p>This project runs Kafka 3.7.0 in <b>KRaft mode</b>: a single container is both the broker (stores data) and the controller (manages metadata). Older Kafka needed a separate ZooKeeper cluster for the controller role.</p>
+
+<h3>The producer</h3>
+<pre><code>writer := &amp;kafka.Writer{
+    Addr:                   kafka.TCP(brokers...),
+    Topic:                  topic,                 <span class="c">// "ticket.reserved"</span>
+    Balancer:               &amp;kafka.Hash{},         <span class="c">// partition = hash(key)</span>
+    AllowAutoTopicCreation: true,
+    Async:                  true,                  <span class="c">// don't wait for Kafka</span>
+    Completion: <span class="k">func</span>(messages []kafka.Message, err error) {
+        <span class="c">// called later, from a background goroutine</span>
+        <span class="k">if</span> err != nil { kafkaMessages.WithLabelValues(<span class="s">"failed"</span>).Add(...) ; <span class="k">return</span> }
+        kafkaMessages.WithLabelValues(<span class="s">"delivered"</span>).Add(...)
+    },
+}
+
+msg := kafka.Message{ Key: []byte(event.Data.EventID), Value: payload }</code></pre>
+
+<h4>The partition key</h4>
+<p>The <b>key</b> is the event ID (<code>evt_123</code>). The Hash balancer sends all messages with the same key to the same partition, and Kafka keeps each partition in order. So every reservation for one concert is read in the order it was written, while different concerts spread across partitions and can be processed in parallel.</p>
+<div class="box sd"><b>System design link: partitioning and ordering</b><p>Global ordering doesn't scale; per-key ordering does. Choosing a partition key is choosing <b>what must stay in order</b>. Key by event and a concert's purchases are ordered. Key by user and each user's history is ordered. Choose a key with too few values and one partition gets all the load: the hot partition, Kafka's version of the hot key.</p></div>
+
+<h4>Async writes and their honest metric</h4>
+<p>With <code>Async: true</code>, <code>WriteMessages</code> puts the message in an in-memory buffer and returns <code>nil</code> immediately. The writer sends batches in the background. That keeps reservation latency low, but it means the returned error says nothing about whether Kafka received the message. The <i>real</i> result arrives later in <code>Completion</code>, which feeds <code>inventory_kafka_messages_total{result="delivered"|"failed"}</code>. If those numbers drift apart from <code>reservations_total{result="reserved"}</code>, events are being lost.</p>
+<div class="box warn"><b>Watch out: the dual-write problem</b><p>The service writes to two systems: Redis (the hold) and Kafka (the event). They cannot be updated atomically together. If the process crashes after the Redis script but before the buffered message is sent, a ticket is held with no event. The handler even ignores the publish error (<code>_ = h.producer.Publish…</code>). The standard fix is the <b>transactional outbox</b>: write the event to the same store as the state, in the same atomic step, and have a separate relay move it to Kafka. Here that could mean the Lua script also does <code>XADD</code> to a Redis Stream that a relay drains into Kafka.</p></div>
+
+<h3>The event format: CloudEvents</h3>
+<p>The message body follows the <b>CloudEvents 1.0</b> standard, a vendor-neutral envelope for events. Every event has the same outer fields, so tools and consumers can route and log events without understanding their contents.</p>
+<pre><code>{
+  <span class="s">"specversion"</span>:     <span class="s">"1.0"</span>,
+  <span class="s">"type"</span>:            <span class="s">"com.flashsale.ticket.reserved"</span>,
+  <span class="s">"source"</span>:          <span class="s">"/services/inventory"</span>,
+  <span class="s">"id"</span>:              <span class="s">"evt_ord_6f1e…"</span>,      <span class="c">// unique per event: consumers can de-duplicate</span>
+  <span class="s">"time"</span>:            <span class="s">"2026-12-19T10:00:00Z"</span>,
+  <span class="s">"datacontenttype"</span>: <span class="s">"application/json"</span>,
+  <span class="s">"data"</span>: {
+    <span class="s">"order_id"</span>: <span class="s">"ord_6f1e…"</span>, <span class="s">"user_id"</span>: <span class="s">"user-1"</span>, <span class="s">"event_id"</span>: <span class="s">"evt_123"</span>,
+    <span class="s">"ticket_count"</span>: 2, <span class="s">"amount_cents"</span>: 15000, <span class="s">"expires_at"</span>: 1797674400
+  }
+}</code></pre>
+<p>The type lives in <code>pkg/events</code>, a shared Go module. Any future consumer imports the same struct, so producer and consumer cannot disagree about field names. Money is in integer cents (<code>amount_cents</code>), never floating-point, because <code>0.1 + 0.2 ≠ 0.3</code> in binary floating point.</p>
+<div class="box idea"><b>In plain words</b><p>An event is a fact in the past tense: "ticket reserved", not "please charge card". Facts can't be refused; they already happened. That is why event names are past-tense and why consumers, not the producer, decide what to do about them.</p></div>
+
+<h3>Where this is heading: the saga</h3>
+<p>The roadmap adds a payment service and a notification worker. A purchase then spans several services, each with its own data, and there is no single transaction across them. The pattern for that is a <b>saga</b>: a chain of local steps, each triggered by an event, with a <b>compensating action</b> for every step that might need undoing.</p>
+<figure>
+<div class="plate" style="--mw:640px">
+<svg class="dg" viewBox="0 0 780 230" role="img" aria-label="Saga: reserved, payment succeeds or fails; failure triggers stock plus one">
+<rect class="okf" x="10" y="80" width="150" height="60" rx="10"/><text x="85" y="106" text-anchor="middle" class="b">inventory</text><text x="85" y="125" text-anchor="middle" class="sm">stock −1, hold</text>
+<path class="lna" d="M160 110 H238" marker-end="url(#aa)"/><text x="200" y="100" text-anchor="middle" class="sm mono">reserved</text>
+<rect class="box dash" x="240" y="80" width="150" height="60" rx="10" style="stroke-dasharray:5 4"/><text x="315" y="106" text-anchor="middle" class="b">payment</text><text x="315" y="125" text-anchor="middle" class="sm">charge card</text>
+<path class="lnok" d="M390 95 C450 60 500 50 548 50" marker-end="url(#ao)"/><text x="460" y="48" class="sm mono">payment.succeeded</text>
+<rect class="box dash" x="550" y="20" width="200" height="60" rx="10" style="stroke-dasharray:5 4"/><text x="650" y="46" text-anchor="middle" class="b">notification</text><text x="650" y="65" text-anchor="middle" class="sm">send ticket email</text>
+<path class="lnh" d="M390 125 C450 160 500 170 548 170" marker-end="url(#ah)"/><text x="460" y="196" class="sm mono">payment.failed</text>
+<rect class="hot" x="550" y="140" width="200" height="60" rx="10"/><text x="650" y="166" text-anchor="middle" class="b">compensate</text><text x="650" y="185" text-anchor="middle" class="sm">stock +1, delete hold</text>
+</svg>
+</div>
+<figcaption><b>Figure 9.2</b> The planned saga (dashed boxes are not built yet). The payment consumer must be <b>idempotent</b> too, because Kafka delivers <i>at least once</i>: after a crash, a consumer may see the same event twice. The CloudEvent <code>id</code> is the natural de-duplication key.</figcaption>
+</figure>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">kafka</span>/<wbr></span><b class="nw">producer.go</b><span class="ln">L18–23</span></span><span class="d"><code>kafka_messages_total{result}</code>: delivered or failed.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">kafka</span>/<wbr></span><b class="nw">producer.go</b><span class="ln">L25–28</span></span><span class="d">The <code>EventProducer</code> interface the handler depends on.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">kafka</span>/<wbr></span><b class="nw">producer.go</b><span class="ln">L34–52</span></span><span class="d">The writer: <code>Hash</code> balancer (line 38), <code>Async</code> (40), <code>Completion</code> callback (41).</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">kafka</span>/<wbr></span><b class="nw">producer.go</b><span class="ln">L54–72</span></span><span class="d"><code>PublishTicketReserved</code>: JSON-encode, key by event ID (line 62), write.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">events</span>/<wbr></span><b class="nw">ticket_events.go</b><span class="ln">L8–25</span></span><span class="d">The CloudEvents envelope and the data inside it.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">pkg</span>/<wbr><span class="nw">events</span>/<wbr></span><b class="nw">ticket_events.go</b><span class="ln">L28–46</span></span><span class="d"><code>NewTicketReservedEvent</code>: fills in ID, type, source and time.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr></span><b class="nw">inventory_handler.go</b><span class="ln">L105</span></span><span class="d">Where the publish error is ignored (<code>_ =</code>).</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L30–58</span></span><span class="d">The Kafka broker in KRaft mode.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L61–73</span></span><span class="d"><code>kafka-ui</code>, to look at topics and messages.</span></li>
+</ul></aside>
+</section>

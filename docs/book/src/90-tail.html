@@ -1,0 +1,385 @@
+
+<div class="part" id="appendices">
+<small>Appendices</small>
+<h2>Reference</h2>
+<p>Look things up: which concept lives where, the numbers and commands you need, and what the words mean.</p>
+</div>
+
+<!-- ============ APPENDIX A ============ -->
+<section id="apA" class="chapter">
+<header>
+<small>Appendix A</small>
+<h2>Concept map</h2>
+<p class="oneline">Every system design idea in this book, the exact place in the code where you can see it, and the chapter that explains it.</p>
+</header>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Concept</th><th>Where in the project</th><th>Ch.</th></tr></thead>
+<tbody>
+<tr><td data-l="Concept"><b>Race condition</b></td><td data-l="Where">read-then-write on stock; check-then-increment in the limiter</td><td data-l="Ch.">1, 10</td></tr>
+<tr><td data-l="Concept"><b>Atomicity</b></td><td data-l="Where">Lua script in <code>redis_inventory.go</code>; <code>atomic.Int64</code> in <code>pkg/limiter</code></td><td data-l="Ch.">8, 10</td></tr>
+<tr><td data-l="Concept"><b>Microservices</b></td><td data-l="Where"><code>services/api-gateway</code>, <code>services/inventory-service</code></td><td data-l="Ch.">2</td></tr>
+<tr><td data-l="Concept"><b>Stateless services</b></td><td data-l="Where">all state in Redis; JWTs carry identity</td><td data-l="Ch.">2, 7, 11</td></tr>
+<tr><td data-l="Concept"><b>Reverse proxy</b></td><td data-l="Where">Traefik; <code>httputil.ReverseProxy</code> in the gateway</td><td data-l="Ch.">4, 5</td></tr>
+<tr><td data-l="Concept"><b>Service discovery</b></td><td data-l="Where">Traefik Docker labels; Prometheus <code>dns_sd_configs</code></td><td data-l="Ch.">4, 12</td></tr>
+<tr><td data-l="Concept"><b>Load balancing (P2C)</b></td><td data-l="Where"><code>loadbalancer.strategy=p2c</code> label</td><td data-l="Ch.">4</td></tr>
+<tr><td data-l="Concept"><b>Health checks</b></td><td data-l="Where"><code>/healthz</code>; Traefik and Docker checks</td><td data-l="Ch.">4, 11</td></tr>
+<tr><td data-l="Concept"><b>Retries</b></td><td data-l="Where"><code>inventory-retry</code> middleware, 3 attempts</td><td data-l="Ch.">4, 11</td></tr>
+<tr><td data-l="Concept"><b>Idempotency</b></td><td data-l="Where">per-user lock key <code>ticket:&lt;event&gt;:lock:&lt;user&gt;</code></td><td data-l="Ch.">8</td></tr>
+<tr><td data-l="Concept"><b>API gateway</b></td><td data-l="Where"><code>services/api-gateway/cmd/main.go</code></td><td data-l="Ch.">5</td></tr>
+<tr><td data-l="Concept"><b>Stateless authentication (JWT)</b></td><td data-l="Where"><code>middleware/jwt.go</code></td><td data-l="Ch.">5</td></tr>
+<tr><td data-l="Concept"><b>Connection pooling</b></td><td data-l="Where"><code>http.Transport</code> settings in the gateway; lbtest body draining</td><td data-l="Ch.">5, 14</td></tr>
+<tr><td data-l="Concept"><b>Rate limiting (token bucket)</b></td><td data-l="Where"><code>middleware/token_bucket.lua</code></td><td data-l="Ch.">6</td></tr>
+<tr><td data-l="Concept"><b>Fail open vs fail closed</b></td><td data-l="Where">rate limiter error path</td><td data-l="Ch.">6</td></tr>
+<tr><td data-l="Concept"><b>Repository pattern, dependency injection</b></td><td data-l="Where"><code>InventoryRepository</code>, <code>EventProducer</code> interfaces</td><td data-l="Ch.">7</td></tr>
+<tr><td data-l="Concept"><b>Chaos engineering</b></td><td data-l="Where"><code>POST /debug/crash</code>, <code>crash-replica.sh</code></td><td data-l="Ch.">7, 11</td></tr>
+<tr><td data-l="Concept"><b>TTL, reservation holds</b></td><td data-l="Where"><code>SET … EX 600</code></td><td data-l="Ch.">8</td></tr>
+<tr><td data-l="Concept"><b>Hot keys</b></td><td data-l="Where"><code>ticket:&lt;event&gt;:stock</code></td><td data-l="Ch.">8</td></tr>
+<tr><td data-l="Concept"><b>Durability (AOF)</b></td><td data-l="Where"><code>redis-server --appendonly yes</code></td><td data-l="Ch.">8</td></tr>
+<tr><td data-l="Concept"><b>Event-driven architecture</b></td><td data-l="Where"><code>ticket.reserved</code> topic</td><td data-l="Ch.">9</td></tr>
+<tr><td data-l="Concept"><b>Partitioning and ordering</b></td><td data-l="Where">Kafka key = event ID, Hash balancer</td><td data-l="Ch.">9</td></tr>
+<tr><td data-l="Concept"><b>Event schema standard</b></td><td data-l="Where">CloudEvents in <code>pkg/events</code></td><td data-l="Ch.">9</td></tr>
+<tr><td data-l="Concept"><b>Dual write, outbox</b></td><td data-l="Where">Redis then Kafka in the handler (gap)</td><td data-l="Ch.">9</td></tr>
+<tr><td data-l="Concept"><b>Saga, compensation</b></td><td data-l="Where">planned payment flow</td><td data-l="Ch.">9, 15</td></tr>
+<tr><td data-l="Concept"><b>Little's Law</b></td><td data-l="Where">the limit of 200</td><td data-l="Ch.">10</td></tr>
+<tr><td data-l="Concept"><b>Load shedding, back-pressure</b></td><td data-l="Where">503 + Retry-After; Traefik <code>inFlightReq</code></td><td data-l="Ch.">10</td></tr>
+<tr><td data-l="Concept"><b>Cascading failure</b></td><td data-l="Where"><code>/healthz</code> outside every limit</td><td data-l="Ch.">10</td></tr>
+<tr><td data-l="Concept"><b>Horizontal scaling</b></td><td data-l="Where"><code>deploy.replicas</code>, <code>--scale</code></td><td data-l="Ch.">11</td></tr>
+<tr><td data-l="Concept"><b>Self-healing</b></td><td data-l="Where"><code>restart: unless-stopped</code></td><td data-l="Ch.">11</td></tr>
+<tr><td data-l="Concept"><b>Single points of failure</b></td><td data-l="Where">Traefik, Redis, Kafka</td><td data-l="Ch.">11</td></tr>
+<tr><td data-l="Concept"><b>Graceful degradation</b></td><td data-l="Where">fail open, async Kafka, P2C, shedding</td><td data-l="Ch.">11</td></tr>
+<tr><td data-l="Concept"><b>Observability (metrics)</b></td><td data-l="Where"><code>pkg/metrics</code>, Prometheus, Grafana</td><td data-l="Ch.">12</td></tr>
+<tr><td data-l="Concept"><b>Cardinality</b></td><td data-l="Where">fixed route names in <code>Instrument</code></td><td data-l="Ch.">12</td></tr>
+<tr><td data-l="Concept"><b>Monorepo, shared libraries</b></td><td data-l="Where"><code>go.work</code>, <code>pkg/</code></td><td data-l="Ch.">13</td></tr>
+<tr><td data-l="Concept"><b>Immutable, minimal images</b></td><td data-l="Where">multi-stage <code>build/Dockerfile</code></td><td data-l="Ch.">13</td></tr>
+<tr><td data-l="Concept"><b>Configuration as code</b></td><td data-l="Where"><code>build/docker-compose.yml</code>, env vars</td><td data-l="Ch.">13</td></tr>
+<tr><td data-l="Concept"><b>Load testing, goodput</b></td><td data-l="Where"><code>tools/lbtest</code></td><td data-l="Ch.">14</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<!-- ============ APPENDIX B ============ -->
+<section id="apB" class="chapter">
+<header>
+<small>Appendix B</small>
+<h2>Cheat sheets</h2>
+<p class="oneline">The ports, settings, keys, metrics and commands you will reach for most.</p>
+</header>
+
+<h3>Ports on your machine</h3>
+<div class="scroll">
+<table>
+<thead><tr><th>Port</th><th>What</th><th>Note</th></tr></thead>
+<tbody>
+<tr><td class="n"><code>8080</code></td><td>Public API (Traefik → gateways)</td><td><code>GATEWAY_HOST_PORT</code> to change</td></tr>
+<tr><td class="n"><code>8090</code></td><td>Traefik dashboard</td><td>no auth</td></tr>
+<tr><td class="n"><code>8082</code></td><td>Kafka UI</td><td>no auth</td></tr>
+<tr><td class="n"><code>3000</code></td><td>Grafana</td><td>localhost only</td></tr>
+<tr><td class="n"><code>9090</code></td><td>Prometheus</td><td>localhost only</td></tr>
+<tr><td class="n"><code>6379</code></td><td>Redis</td><td>for tests and <code>redis-cli</code></td></tr>
+<tr><td class="n"><code>29092</code></td><td>Kafka (from the host)</td><td><code>9092</code> inside Docker</td></tr>
+</tbody>
+</table>
+</div>
+<p>Inside the network: gateways listen on <code>8080</code>, inventory on <code>8081</code>, every service's metrics on <code>9091</code>, Traefik's internal entrypoint on <code>80</code>, the Redis exporter on <code>9121</code>.</p>
+
+<h3>Settings</h3>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Variable</th><th>Default</th><th>Effect</th></tr></thead>
+<tbody>
+<tr><td data-l="Variable"><code>JWT_SECRET</code></td><td data-l="Default">in compose</td><td data-l="Effect">HMAC key for tokens (gateway)</td></tr>
+<tr><td data-l="Variable"><code>RATE_LIMIT_RPS</code> / <code>RATE_LIMIT_BURST</code></td><td data-l="Default">10 / 20</td><td data-l="Effect">token bucket refill rate and size per IP</td></tr>
+<tr><td data-l="Variable"><code>TRUST_PROXY_HEADERS</code></td><td data-l="Default">true</td><td data-l="Effect">read client IP from <code>X-Forwarded-For</code></td></tr>
+<tr><td data-l="Variable"><code>INVENTORY_SERVICE_URL</code></td><td data-l="Default"><code>http://traefik:80</code></td><td data-l="Effect">where the gateway forwards</td></tr>
+<tr><td data-l="Variable"><code>CONCURRENCY_LIMIT</code></td><td data-l="Default">67</td><td data-l="Effect">per-replica in-flight limit, 0 = off</td></tr>
+<tr><td data-l="Variable"><code>INVENTORY_MAX_INFLIGHT</code></td><td data-l="Default">200</td><td data-l="Effect">Traefik ceiling for inventory</td></tr>
+<tr><td data-l="Variable"><code>INVENTORY_LB_STRATEGY</code></td><td data-l="Default">p2c</td><td data-l="Effect">or <code>wrr</code> for round robin</td></tr>
+<tr><td data-l="Variable"><code>KAFKA_TOPIC</code></td><td data-l="Default"><code>ticket.reserved</code></td><td data-l="Effect">event topic</td></tr>
+<tr><td data-l="Variable"><code>CHAOS_ENABLED</code></td><td data-l="Default">true (dev)</td><td data-l="Effect">enables <code>/debug/crash</code>; never in production</td></tr>
+<tr><td data-l="Variable"><code>ARTIFICIAL_DELAY_MS</code></td><td data-l="Default">0 (200 on slow replica)</td><td data-l="Effect">adds latency for the demo</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>Redis keys</h3>
+<pre><code>ticket:&lt;event&gt;:stock             <span class="c"># integer, tickets left</span>
+ticket:&lt;event&gt;:lock:&lt;user&gt;       <span class="c"># order ID, expires after 600s</span>
+ratelimit:ip:&lt;ip&gt;                <span class="c"># hash {tokens, ts}, short expiry</span></code></pre>
+
+<h3>Metrics</h3>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Metric</th><th>Type</th><th>Labels</th></tr></thead>
+<tbody>
+<tr><td data-l="Metric"><code>http_requests_total</code></td><td data-l="Type">counter</td><td data-l="Labels">route, method, code, replica</td></tr>
+<tr><td data-l="Metric"><code>http_request_duration_seconds</code></td><td data-l="Type">histogram</td><td data-l="Labels">route, replica</td></tr>
+<tr><td data-l="Metric"><code>http_requests_in_flight</code></td><td data-l="Type">gauge</td><td data-l="Labels">route, replica</td></tr>
+<tr><td data-l="Metric"><code>gateway_rate_limit_decisions_total</code></td><td data-l="Type">counter</td><td data-l="Labels">result</td></tr>
+<tr><td data-l="Metric"><code>inventory_reservations_total</code></td><td data-l="Type">counter</td><td data-l="Labels">result: reserved, sold_out, already_reserved, error</td></tr>
+<tr><td data-l="Metric"><code>inventory_kafka_messages_total</code></td><td data-l="Type">counter</td><td data-l="Labels">result: delivered, failed</td></tr>
+<tr><td data-l="Metric"><code>concurrency_limit</code>, <code>concurrency_limit_shed_total</code></td><td data-l="Type">gauge, counter</td><td data-l="Labels">replica</td></tr>
+<tr><td data-l="Metric"><code>traefik_service_server_up</code></td><td data-l="Type">gauge</td><td data-l="Labels">service, url</td></tr>
+<tr><td data-l="Metric"><code>redis_key_value</code></td><td data-l="Type">gauge</td><td data-l="Labels">key (stock keys)</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>Commands</h3>
+<pre><code><span class="c"># start, stop, rebuild (from build/)</span>
+docker compose up -d --build
+docker compose down
+docker compose --profile lb-demo up -d               <span class="c"># add the slow replica</span>
+docker compose up -d --scale inventory-service=5
+
+<span class="c"># data and tokens (from the repo root)</span>
+scripts/seed-stock.sh evt-1 100
+scripts/make-token.py user-1
+
+<span class="c"># experiments</span>
+scripts/lb-test.sh -n 60000 -c 200                   <span class="c"># load test against Traefik</span>
+scripts/ratelimit-test.sh                            <span class="c"># show the rate limiter</span>
+scripts/crash-replica.sh                             <span class="c"># kill one inventory replica</span>
+
+<span class="c"># tests (Redis must be running for the integration tests)</span>
+go test -race ./...</code></pre>
+</section>
+
+<!-- ============ APPENDIX C ============ -->
+<section id="apC" class="chapter">
+<header>
+<small>Appendix C</small>
+<h2>Glossary</h2>
+<p class="oneline">Plain definitions of the terms used in this book.</p>
+</header>
+<dl class="gloss">
+<dt>202 Accepted</dt><dd>HTTP status meaning "received and will be processed", used because payment hasn't happened yet.</dd>
+<dt>AIMD</dt><dd>Additive increase, multiplicative decrease: grow a limit slowly, cut it sharply on trouble. Used by TCP.</dd>
+<dt>AOF</dt><dd>Append-only file: Redis's log of every write, replayed on restart.</dd>
+<dt>Atomic</dt><dd>Happens completely or not at all, with nothing else able to see or act in the middle.</dd>
+<dt>Back-pressure</dt><dd>A signal from a busy component telling senders to slow down.</dd>
+<dt>Cardinality</dt><dd>The number of distinct label combinations, and so of time series, a metric produces.</dd>
+<dt>Cascading failure</dt><dd>One failure overloads the parts that remain, which then fail too.</dd>
+<dt>CloudEvents</dt><dd>A standard envelope format for events.</dd>
+<dt>Compensation</dt><dd>An action that undoes an earlier step in a saga, such as returning a ticket to stock.</dd>
+<dt>Concurrency</dt><dd>How many things are in progress at the same moment.</dd>
+<dt>Consumer group</dt><dd>A set of Kafka readers that share a topic's partitions between them.</dd>
+<dt>Container</dt><dd>A packaged program plus everything it needs, isolated from others on the same machine.</dd>
+<dt>Entrypoint</dt><dd>A port Traefik listens on.</dd>
+<dt>Fail open / fail closed</dt><dd>When a check can't run, allow (open) or deny (closed).</dd>
+<dt>Goodput</dt><dd>Successful results per second, ignoring rejected or failed requests.</dd>
+<dt>Goroutine</dt><dd>Go's lightweight thread; thousands can run cheaply.</dd>
+<dt>Health check</dt><dd>A regular "are you OK?" request used to decide whether to send traffic.</dd>
+<dt>Histogram</dt><dd>A metric that counts how many observations fell into each value range.</dd>
+<dt>Hot key</dt><dd>One key that receives a disproportionate share of traffic.</dd>
+<dt>Idempotent</dt><dd>Doing it twice has the same effect as doing it once.</dd>
+<dt>JWT</dt><dd>JSON Web Token: a signed, self-contained statement of who the user is.</dd>
+<dt>KRaft</dt><dd>Kafka's built-in controller mode, which replaced ZooKeeper.</dd>
+<dt>Latency</dt><dd>How long one request takes.</dd>
+<dt>Little's Law</dt><dd>In flight = throughput × latency.</dd>
+<dt>Load shedding</dt><dd>Rejecting excess work on purpose to protect the work already accepted.</dd>
+<dt>Lua script</dt><dd>A small program Redis runs as one uninterruptible command.</dd>
+<dt>Middleware</dt><dd>Code that wraps a handler to add behaviour before or after it.</dd>
+<dt>Offset</dt><dd>A reader's position in a Kafka partition.</dd>
+<dt>Outbox</dt><dd>Storing an outgoing event with the state change, then relaying it, to avoid dual writes.</dd>
+<dt>p95</dt><dd>95th percentile: 95% of requests were at least this fast.</dd>
+<dt>P2C</dt><dd>Power of two choices: pick two servers at random and use the less busy one.</dd>
+<dt>Partition</dt><dd>An ordered slice of a Kafka topic; the unit of parallelism and ordering.</dd>
+<dt>Pull model</dt><dd>The monitoring system fetches metrics from targets.</dd>
+<dt>Race condition</dt><dd>A bug where the result depends on the timing of concurrent operations.</dd>
+<dt>Rate limit</dt><dd>A cap on requests per unit of time, per client.</dd>
+<dt>Replica</dt><dd>One of several identical running copies of a service.</dd>
+<dt>Reverse proxy</dt><dd>A server that receives requests and forwards them to other servers.</dd>
+<dt>Saga</dt><dd>A multi-service process made of local steps, each with a compensating step.</dd>
+<dt>Service discovery</dt><dd>Finding the current addresses of a service's replicas automatically.</dd>
+<dt>Single point of failure</dt><dd>A part whose failure alone stops the whole system.</dd>
+<dt>Stateless</dt><dd>Keeps no data between requests, so any copy can serve any request.</dd>
+<dt>Throughput</dt><dd>How many requests are completed per second.</dd>
+<dt>Token bucket</dt><dd>A rate-limiting method where requests spend tokens that refill at a fixed rate.</dd>
+<dt>TTL</dt><dd>Time to live: how long until data expires automatically.</dd>
+</dl>
+</section>
+
+<section id="apD" class="chapter">
+<header>
+<small>Appendix D</small>
+<h2>Code index by responsibility</h2>
+<p class="oneline">Every important job in the system, and the exact file and lines that do it. Line numbers match the commit this book describes.</p>
+</header>
+<div class="scroll"><table class="stack codeidx">
+<thead><tr><th>Job</th><th>File and lines</th><th>What it does</th></tr></thead>
+<tbody>
+<tr class="first"><td data-l="Job" rowspan="4" class="area">Traffic: routing and load balancing</td><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">docker-compose.yml</span></code> <span class="ln">L88–91</span></td><td data-l="Does">Traefik discovers containers and opens the two entrypoints</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">docker-compose.yml</span></code> <span class="ln">L133–135, 220–222</span></td><td data-l="Does">Routers: which paths go to which service</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">docker-compose.yml</span></code> <span class="ln">L155–161, 223–225</span></td><td data-l="Does">Load-balancer strategy (P2C) and health checks</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr><span class="nw">main.go</span></code> <span class="ln">L33–55</span></td><td data-l="Does">Gateway reverse proxy, Host rewrite, connection pool</td></tr>
+<tr class="first"><td data-l="Job" rowspan="5" class="area">Traffic: limiting and shedding</td><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr><span class="nw">token_bucket.lua</span></code> <span class="ln">L1–43</span></td><td data-l="Does">Token bucket per client IP</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr><span class="nw">rate_limiter.go</span></code> <span class="ln">L91–127</span></td><td data-l="Does">429 + Retry-After, fail open</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">docker-compose.yml</span></code> <span class="ln">L143–144</span></td><td data-l="Does">Shared in-flight ceiling (200)</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">pkg</span>/<wbr><span class="nw">limiter</span>/<wbr><span class="nw">limiter.go</span></code> <span class="ln">L58–77</span></td><td data-l="Does">Per-replica concurrency limit, 503 + Retry-After</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr><span class="nw">main.go</span></code> <span class="ln">L73</span></td><td data-l="Does">5s request timeout</td></tr>
+<tr class="first"><td data-l="Job" rowspan="4" class="area">Identity and security</td><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr><span class="nw">jwt.go</span></code> <span class="ln">L21–58</span></td><td data-l="Does">JWT verification</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr><span class="nw">main.go</span></code> <span class="ln">L105–108</span></td><td data-l="Does">Passes the user ID on as X-User-ID</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr><span class="nw">rate_limiter.go</span></code> <span class="ln">L137–151</span></td><td data-l="Does">Trusting X-Forwarded-For only behind Traefik</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">docker-compose.yml</span></code> <span class="ln">L89, 135</span></td><td data-l="Does">Only labelled containers are exposed; inventory is internal-only</td></tr>
+<tr class="first"><td data-l="Job" rowspan="3" class="area">Correctness: never oversell</td><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr><span class="nw">redis_inventory.go</span></code> <span class="ln">L19–42</span></td><td data-l="Does">Atomic check-and-take in Lua</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr><span class="nw">redis_inventory.go</span></code> <span class="ln">L72–94</span></td><td data-l="Does">Script result → Go errors</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr><span class="nw">inventory_handler.go</span></code> <span class="ln">L73–92</span></td><td data-l="Does">Go errors → HTTP 202 / 409 / 410</td></tr>
+<tr class="first"><td data-l="Job" rowspan="3" class="area">Events</td><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">kafka</span>/<wbr><span class="nw">producer.go</span></code> <span class="ln">L34–72</span></td><td data-l="Does">Async Kafka writer keyed by event ID</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">pkg</span>/<wbr><span class="nw">events</span>/<wbr><span class="nw">ticket_events.go</span></code> <span class="ln">L8–46</span></td><td data-l="Does">CloudEvents envelope</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">handler</span>/<wbr><span class="nw">inventory_handler.go</span></code> <span class="ln">L95–105</span></td><td data-l="Does">Publish after a successful reservation</td></tr>
+<tr class="first"><td data-l="Job" rowspan="5" class="area">Resilience</td><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">docker-compose.yml</span></code> <span class="ln">L124–128</span></td><td data-l="Does">Replicas and restart policy</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">docker-compose.yml</span></code> <span class="ln">L151–152</span></td><td data-l="Does">Retry on another replica</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr><span class="nw">main.go</span></code> <span class="ln">L92–95</span></td><td data-l="Does">Gateway health check outside the rate limiter</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">cmd</span>/<wbr><span class="nw">main.go</span></code> <span class="ln">L73–76</span></td><td data-l="Does">Inventory health check outside the concurrency limiter</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr><span class="nw">main.go</span></code> <span class="ln">L72</span></td><td data-l="Does">Recoverer: a panic becomes a 500, not a crash</td></tr>
+<tr class="first"><td data-l="Job" rowspan="3" class="area">Observability</td><td data-l="File"><code class="p"><span class="nw">pkg</span>/<wbr><span class="nw">metrics</span>/<wbr><span class="nw">metrics.go</span></code> <span class="ln">L25–124</span></td><td data-l="Does">Shared Prometheus metrics package</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">monitoring</span>/<wbr><span class="nw">prometheus</span>/<wbr><span class="nw">prometheus.yml</span></code> <span class="ln">L16–39</span></td><td data-l="Does">Scrape targets found through Docker DNS</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">monitoring</span>/<wbr><span class="nw">grafana</span>/<wbr><span class="nw">generate_dashboard.py</span></code></td><td data-l="Does">Dashboard as code</td></tr>
+<tr class="first"><td data-l="Job" rowspan="4" class="area">Build, run and test</td><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">*</span>/<wbr><span class="nw">Dockerfile</span></code></td><td data-l="Does">Two-stage image builds</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">build</span>/<wbr><span class="nw">docker-compose.yml</span></code></td><td data-l="Does">The full system</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">services</span>/<wbr><span class="nw">inventory-service</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">repository</span>/<wbr><span class="nw">redis_inventory_test.go</span></code> <span class="ln">L15</span></td><td data-l="Does">Double-booking race test</td></tr>
+<tr class=""><td data-l="File"><code class="p"><span class="nw">tools</span>/<wbr><span class="nw">lbtest</span>/<wbr><span class="nw">main.go</span></code> <span class="ln">L37–171</span></td><td data-l="Does">Load tester</td></tr>
+</tbody></table></div>
+</section>
+<footer class="end">
+<p><b>Selling the last ticket</b> · a guided tour of the flash-sale-system backend.</p>
+<p>Written from the source on branch <code>feat/concurrency-limit</code>. The project's own docs in <code>docs/</code> go deeper on each topic.</p>
+</footer>
+
+</main>
+</div>
+
+<script>
+{
+  /* ---- rail highlighting ---- */
+  const links = [...document.querySelectorAll('.rail a')];
+  const byId = new Map(links.map(a => [a.getAttribute('href').slice(1), a]));
+  const secs = [...byId.keys()].map(id => document.getElementById(id)).filter(Boolean);
+  if ('IntersectionObserver' in window && secs.length) {
+    const io = new IntersectionObserver(entries => {
+      entries.forEach(e => {
+        if (e.isIntersecting) {
+          links.forEach(a => a.classList.remove('on'));
+          const a = byId.get(e.target.id);
+          if (a) a.classList.add('on');
+        }
+      });
+    }, { rootMargin: '-20% 0px -70% 0px' });
+    secs.forEach(s => io.observe(s));
+  }
+
+  /* ---- concurrency sweep charts (Chapter 10) ---- */
+  const W = [1, 5, 10, 25, 50, 100, 200, 400, 800];
+  const S = [
+    { name: 'No limits', color: 'var(--s2)', ok: [965, 4126, 4933, 6374, 7692, 7086, 8058, 7940, 7677], p95: [2, 2, 4, 7, 11, 27, 45, 90, 181] },
+    { name: 'With limits', color: 'var(--s1)', ok: [927, 4255, 5693, 6690, 7121, 8054, 9259, 7741, 7724], p95: [2, 2, 3, 7, 13, 23, 37, 83, 140],
+      rej: ['0', '0', '0', '0', '0', '0', '0', '12%', '20%'] }
+  ];
+  const NS = 'http://www.w3.org/2000/svg';
+  const fmt = n => n.toLocaleString('en-US');
+  const mk = (tag, attrs, parent) => {
+    const el = document.createElementNS(NS, tag);
+    for (const k in attrs) el.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(el);
+    return el;
+  };
+
+  function draw(host, key, yMax, yTicks, unit) {
+    if (!host) return;
+    host.textContent = '';
+    const w = host.clientWidth || 360, h = host.clientHeight || 260;
+    const m = { l: 46, r: 14, t: 12, b: 34 };
+    const iw = w - m.l - m.r, ih = h - m.t - m.b;
+    const lx = Math.log2(W[0]), hx = Math.log2(W[W.length - 1]);
+    const x = v => m.l + (Math.log2(v) - lx) / (hx - lx) * iw;
+    const y = v => m.t + ih - v / yMax * ih;
+    const svg = mk('svg', { viewBox: `0 0 ${w} ${h}`, role: 'img',
+      'aria-label': key === 'ok' ? 'Successful requests per second by worker count' : 'p95 latency by worker count' }, host);
+    yTicks.forEach(t => {
+      mk('line', { x1: m.l, x2: w - m.r, y1: y(t), y2: y(t), stroke: 'var(--line)', 'stroke-width': 1 }, svg);
+      const tx = mk('text', { x: m.l - 6, y: y(t) + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'var(--ink2)' }, svg);
+      tx.textContent = t >= 1000 ? (t / 1000) + 'k' : t + (t === 0 ? '' : unit);
+    });
+    W.forEach(v => {
+      const tx = mk('text', { x: x(v), y: h - m.b + 18, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--ink2)' }, svg);
+      tx.textContent = v;
+    });
+    const xl = mk('text', { x: m.l + iw / 2, y: h - 2, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--ink2)' }, svg);
+    xl.textContent = 'concurrent workers';
+    S.forEach(s => {
+      const d = s[key].map((v, i) => (i ? 'L' : 'M') + x(W[i]).toFixed(1) + ' ' + y(v).toFixed(1)).join(' ');
+      mk('path', { d, fill: 'none', stroke: s.color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, svg);
+      s[key].forEach((v, i) => mk('circle', { cx: x(W[i]), cy: y(v), r: 4, fill: s.color, stroke: 'var(--bg)', 'stroke-width': 2 }, svg));
+    });
+    /* crosshair + tooltip */
+    const cross = mk('line', { y1: m.t, y2: m.t + ih, stroke: 'var(--ink2)', 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: 0 }, svg);
+    const tip = document.createElement('div');
+    tip.className = 'tip';
+    host.appendChild(tip);
+    const hit = mk('rect', { x: m.l, y: m.t, width: iw, height: ih, fill: 'transparent' }, svg);
+    const show = ev => {
+      const r = svg.getBoundingClientRect();
+      const px = (ev.clientX - r.left) * (w / r.width);
+      let best = 0;
+      W.forEach((v, i) => { if (Math.abs(x(v) - px) < Math.abs(x(W[best]) - px)) best = i; });
+      const cx = x(W[best]);
+      cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('opacity', 1);
+      const val = s => key === 'ok' ? fmt(s.ok[best]) + ' ok/s' : s.p95[best] + ' ms';
+      tip.textContent = '';
+      const head = document.createElement('div');
+      head.style.fontWeight = '600';
+      head.textContent = W[best] + ' workers';
+      tip.appendChild(head);
+      S.forEach(s => {
+        const row = document.createElement('div');
+        row.textContent = s.name + ': ' + val(s) + (s.rej && key === 'ok' && s.rej[best] !== '0' ? ' (' + s.rej[best] + ' rejected)' : '');
+        tip.appendChild(row);
+      });
+      const top = Math.min(...S.map(s => y(s[key][best])));
+      tip.style.left = Math.max(70, Math.min(r.width - 70, cx * r.width / w)) + 'px';
+      tip.style.top = Math.max(40, top * r.height / h) + 'px';
+      tip.style.opacity = 1;
+    };
+    const hide = () => { tip.style.opacity = 0; cross.setAttribute('opacity', 0); };
+    hit.addEventListener('pointermove', show);
+    hit.addEventListener('pointerdown', show);
+    hit.addEventListener('pointerleave', hide);
+  }
+
+  const drawAll = () => {
+    draw(document.getElementById('chartTput'), 'ok', 10000, [0, 2500, 5000, 7500, 10000], '');
+    draw(document.getElementById('chartP95'), 'p95', 200, [0, 50, 100, 150, 200], 'ms');
+  };
+  drawAll();
+  let rt;
+  window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(drawAll, 120); });
+
+  /* table view of the same data */
+  const tbl = document.getElementById('sweepTable');
+  if (tbl) {
+    const row = (cells, th) => {
+      const tr = document.createElement('tr');
+      cells.forEach((c, i) => {
+        const td = document.createElement(th || i === 0 ? 'th' : 'td');
+        if (i > 0) td.className = 'n';
+        td.textContent = c;
+        tr.appendChild(td);
+      });
+      return tr;
+    };
+    const thead = document.createElement('thead');
+    thead.appendChild(row(['Workers', ...W.map(String)], true));
+    const tb = document.createElement('tbody');
+    tb.appendChild(row(['No limits, ok/s', ...S[0].ok.map(fmt)]));
+    tb.appendChild(row(['No limits, p95 ms', ...S[0].p95.map(String)]));
+    tb.appendChild(row(['Limits, ok/s', ...S[1].ok.map(fmt)]));
+    tb.appendChild(row(['Limits, p95 ms', ...S[1].p95.map(String)]));
+    tb.appendChild(row(['Limits, rejected', ...S[1].rej]));
+    tbl.append(thead, tb);
+  }
+}
+</script>
+</body>
+</html>

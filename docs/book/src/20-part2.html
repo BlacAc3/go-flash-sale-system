@@ -1,0 +1,455 @@
+
+<div class="part" id="part2">
+<small>Part II</small>
+<h2>The front door</h2>
+<p>Everything a request passes through before it is allowed near the stock: the load balancer, the gateway, and the rate limiter they share.</p>
+</div>
+
+<!-- ============ CHAPTER 4 ============ -->
+<section id="ch4" class="chapter">
+<header>
+<small>Chapter 4</small>
+<h2>Traefik: reverse proxy and load balancer</h2>
+<p class="oneline">Traefik is the only thing the outside world can talk to. It finds the service copies by itself, sends each request to the least busy one it samples, and stops sending to copies that fail their health check.</p>
+</header>
+
+<h3>What a reverse proxy is</h3>
+<p>A normal (forward) proxy sits in front of <i>clients</i> and talks to the internet on their behalf. A <b>reverse proxy</b> sits in front of <i>servers</i>: clients talk to it as if it were the server, and it passes each request to one of the real servers behind it. The client never learns how many servers there are or where they live.</p>
+<div class="box idea"><b>In plain words</b><p>A reverse proxy is a restaurant host. You never walk into the kitchen. You tell the host what you want, the host picks a free waiter, and the waiter brings your food. You only ever deal with the host.</p></div>
+<p>This project uses <b>Traefik v3.6</b>. It runs as one container with <b>two entrypoints</b> (two listening ports), which gives two separate tiers:</p>
+
+<figure>
+<div class="plate" style="--mw:640px">
+<svg class="dg" viewBox="0 0 760 300" role="img" aria-label="Traefik's two entrypoints: public routes only to gateways, web routes only to inventory">
+<rect class="acc" x="250" y="20" width="260" height="260" rx="14"/>
+<text x="380" y="48" text-anchor="middle" class="ttl">Traefik container</text>
+<rect class="box" x="275" y="70" width="210" height="80" rx="10"/>
+<text x="380" y="98" text-anchor="middle" class="b">entrypoint public :8000</text>
+<text x="380" y="120" text-anchor="middle" class="sm">router gateway</text>
+<text x="380" y="138" text-anchor="middle" class="sm mono">PathPrefix(`/`)</text>
+<rect class="box" x="275" y="175" width="210" height="80" rx="10"/>
+<text x="380" y="203" text-anchor="middle" class="b">entrypoint web :80</text>
+<text x="380" y="225" text-anchor="middle" class="sm">router inventory</text>
+<text x="380" y="243" text-anchor="middle" class="sm mono">PathPrefix(`/api/v1/tickets`)</text>
+<text x="20" y="104" class="b">Host :8080</text>
+<text x="20" y="124" class="sm">the only open door</text>
+<path class="lna" d="M120 110 H272" marker-end="url(#aa)"/>
+<rect class="box" x="580" y="80" width="160" height="60" rx="10"/><text x="660" y="108" text-anchor="middle" class="b">3 × gateway</text><text x="660" y="127" text-anchor="middle" class="sm">port 8080</text>
+<rect class="box" x="580" y="185" width="160" height="60" rx="10"/><text x="660" y="213" text-anchor="middle" class="b">3 × inventory</text><text x="660" y="232" text-anchor="middle" class="sm">port 8081</text>
+<path class="lna" d="M485 110 H578" marker-end="url(#aa)"/>
+<path class="lna" d="M485 215 H578" marker-end="url(#aa)"/>
+<path class="lna dash" d="M660 140 C660 170 540 170 487 200" marker-end="url(#aa)"/>
+<text x="560" y="168" class="sm">gateway calls http://traefik:80</text>
+<text x="20" y="215" class="th b">Not published.</text>
+<text x="20" y="235" class="sm">Only reachable from inside</text>
+<text x="20" y="253" class="sm">the Docker network.</text>
+</svg>
+</div>
+<figcaption><b>Figure 4.1</b> One process, two doors. A router only listens on the entrypoints it names, so nothing arriving on the public door can be routed straight to inventory. Every outside request must pass a gateway first.</figcaption>
+</figure>
+
+<div class="box sd"><b>System design link: network segmentation</b><p>Keeping internal services off the public network is called <b>segmentation</b> or <b>defence in depth</b>. Even if someone discovers the inventory API, they cannot reach it without going through the gateway's rate limit and authentication.</p></div>
+
+<h3>Service discovery: how Traefik finds the copies</h3>
+<p>The inventory replicas have no fixed addresses. Docker gives each container a new IP every time it starts, and you can change the number of copies at any time with <code>docker compose up -d --scale inventory-service=5</code>. So how does Traefik know where to send traffic?</p>
+<p>Traefik is given read-only access to the Docker socket (<code>/var/run/docker.sock</code>). It watches Docker's event stream. Whenever a container starts or stops, Traefik reads its <b>labels</b>. Containers that say <code>traefik.enable=true</code> are added to the matching service; stopped ones are removed. Nobody edits a config file.</p>
+<pre><code><span class="c"># build/docker-compose.yml, inventory-service labels (shortened)</span>
+- traefik.enable=true
+- traefik.http.routers.inventory.rule=PathPrefix(`/api/v1/tickets`)
+- traefik.http.routers.inventory.entrypoints=web
+- traefik.http.routers.inventory.middlewares=inventory-inflight,inventory-retry
+- traefik.http.services.inventory.loadbalancer.server.port=8081
+- traefik.http.services.inventory.loadbalancer.strategy=${INVENTORY_LB_STRATEGY:-p2c}
+- traefik.http.services.inventory.loadbalancer.healthcheck.path=/healthz
+- traefik.http.services.inventory.loadbalancer.healthcheck.interval=5s</code></pre>
+<p>The labels describe three Traefik ideas: a <b>router</b> (which requests match), <b>middlewares</b> (what to do to them on the way), and a <b>service</b> (where to send them, and how to choose).</p>
+<div class="box sd"><b>System design link: service discovery</b><p>In any system where servers come and go, something must keep an up-to-date list of who is alive and where. Here it is Docker labels plus Traefik. In Kubernetes it is Services and Endpoints. In other setups it is Consul or etcd. The pattern is the same: <b>servers register, the balancer subscribes</b>.</p></div>
+
+<h3>Load balancing: choosing a copy</h3>
+<p>Once Traefik has a list of healthy copies, it has to pick one for each request. There are many ways to do this. The two that matter here:</p>
+<ul>
+<li><b>Round robin (WRR):</b> take turns: A, B, C, A, B, C. Fair if all copies are equally fast. Blind if one is slow.</li>
+<li><b>Power of two choices (P2C):</b> pick <b>two</b> copies at random, look at how many requests each is currently handling, and send to the one with fewer. This is the default here.</li>
+</ul>
+
+<figure>
+<div class="plate" style="--mw:620px">
+<svg class="dg" viewBox="0 0 740 280" role="img" aria-label="Power of two choices: sample two replicas, pick the one with fewer in-flight requests">
+<text x="20" y="30" class="ttl">Power of two choices</text>
+<g transform="translate(30,60)">
+<rect class="box" width="150" height="190" rx="10"/><text x="75" y="26" text-anchor="middle" class="b">Replica A</text>
+<rect class="box" x="190" width="150" height="190" rx="10" style="stroke:var(--acc);stroke-width:2.5"/><text x="265" y="26" text-anchor="middle" class="b">Replica B</text>
+<rect class="box" x="380" width="150" height="190" rx="10" style="stroke:var(--acc);stroke-width:2.5"/><text x="455" y="26" text-anchor="middle" class="b">Replica C (slow)</text>
+<g class="ta"><rect x="25" y="150" width="100" height="14" rx="3"/><rect x="25" y="132" width="100" height="14" rx="3"/><rect x="25" y="114" width="100" height="14" rx="3"/></g>
+<g class="ta"><rect x="215" y="150" width="100" height="14" rx="3"/><rect x="215" y="132" width="100" height="14" rx="3"/></g>
+<g class="th"><rect x="405" y="150" width="100" height="14" rx="3"/><rect x="405" y="132" width="100" height="14" rx="3"/><rect x="405" y="114" width="100" height="14" rx="3"/><rect x="405" y="96" width="100" height="14" rx="3"/><rect x="405" y="78" width="100" height="14" rx="3"/><rect x="405" y="60" width="100" height="14" rx="3"/></g>
+<text x="75" y="184" text-anchor="middle" class="sm">3 in flight</text>
+<text x="265" y="184" text-anchor="middle" class="sm b">2 in flight ✓</text>
+<text x="455" y="184" text-anchor="middle" class="sm">6 in flight</text>
+</g>
+<text x="590" y="100" class="sm">1. Sample B and C</text>
+<text x="590" y="124" class="sm">2. Compare in-flight</text>
+<text x="590" y="148" class="sm">3. Send to B</text>
+<text x="590" y="186" class="sm">A slow copy piles up</text>
+<text x="590" y="206" class="sm">requests, so it loses</text>
+<text x="590" y="226" class="sm">almost every comparison.</text>
+</svg>
+</div>
+<figcaption><b>Figure 4.2</b> P2C. Slowness shows up as a pile of in-flight requests, and P2C steers around piles without needing to measure latency.</figcaption>
+</figure>
+
+<p>Why only two, and not "check all and pick the best"? If every balancer always picks the single least-loaded copy, they all pile onto the same one at the same moment (a <b>herd effect</b>). Sampling two at random spreads traffic out while still avoiding bad choices. A well-known result in load-balancing research shows that going from one random choice to two improves the worst-case load dramatically, and going beyond two adds little.</p>
+
+<h4>The measured difference</h4>
+<p>The project tests this with a deliberately slow copy, <code>inventory-slow</code>, which adds 200ms to every request. It is the same image with the same labels, so Traefik adds it to the same pool of four.</p>
+<div class="bars" role="img" aria-label="Share of traffic sent to the slow replica">
+<div class="bar"><span>Round robin</span><i style="width:100%" class="h"></i><b>25%</b></div>
+<div class="bar"><span>Power of two choices</span><i style="width:6%" class="a"></i><b>1.5%</b></div>
+</div>
+<p style="margin-top:-.6em;font-size:15px;color:var(--ink2)">Share of all requests that went to the slow replica (out of 4). Round robin gives it a fair quarter, so a quarter of users wait 200ms extra. P2C gives it almost nothing.</p>
+
+<h3>Health checks: removing dead copies</h3>
+<p>Every 5 seconds, Traefik sends <code>GET /healthz</code> to each copy. A copy that fails is taken out of rotation until it passes again. There are actually two separate health checks in the compose file, and they do different jobs:</p>
+<div class="scroll">
+<table>
+<thead><tr><th>Check</th><th>Who runs it</th><th>What it decides</th></tr></thead>
+<tbody>
+<tr><td>Traefik <code>healthcheck.path=/healthz</code></td><td>Traefik</td><td>Whether this copy receives traffic</td></tr>
+<tr><td>Docker <code>healthcheck: wget …/healthz</code></td><td>Docker</td><td>Whether the container counts as healthy, which other containers' <code>depends_on</code> wait for</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box warn"><b>Watch out: health checks must be cheap and independent</b><p>Both services register <code>/healthz</code> <i>outside</i> their limiters. The gateway's health check does not touch Redis. If it did, one Redis hiccup would make every gateway fail its check at once and Traefik would take the whole API offline, turning a small problem into a total outage. A health check should answer "is this process alive and able to serve?", not "is everything it depends on perfect?".</p></div>
+
+<h3>Retries: hiding a crash from the user</h3>
+<p>The inventory router has a <b>retry middleware</b>: up to 3 attempts, starting 50ms apart. If Traefik cannot connect to a copy (it just crashed, or is restarting), it quietly tries another one. The user sees a slightly slower success instead of an error.</p>
+<p>Traefik retries only on <b>connection errors</b>, not on error responses. If a copy answers 503 "busy", that answer goes straight back to the client. Retrying busy answers inside the system would multiply the load exactly when the system is overloaded, an effect called a <b>retry storm</b>.</p>
+<div class="box sd"><b>System design link: retries need idempotency</b><p>Retrying a request that buys something is dangerous: what if the first attempt actually worked and only the reply was lost? You would buy twice. Retries are only safe when the operation is <b>idempotent</b>, meaning doing it twice has the same effect as doing it once. Chapter 8 shows how the reservation script makes that true: a second attempt by the same user gets 409, not a second ticket.</p></div>
+
+<h3>The in-flight ceiling</h3>
+<p>The last Traefik feature is a hard cap: <code>inflightreq.amount=200</code>. If 200 requests are already in progress across <i>all</i> inventory copies, the next one is rejected instantly with 429. The middleware order is <code>inventory-inflight, inventory-retry</code>, so retries happen inside the cap and cannot push the total above 200. Why 200, and why grouped by <code>requesthost</code>, is the subject of Chapter 10.</p>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">Static configuration (how Traefik itself runs)</li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L88–89</span></span><span class="d">Docker provider: discover containers from labels; ignore any container not labelled <code>traefik.enable=true</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L90–91</span></span><span class="d">Two entrypoints: <code>web :80</code> (internal only) and <code>public :8000</code> (published to the host).</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L98–101</span></span><span class="d">Traefik’s own Prometheus metrics, labelled by entrypoint, router and service.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L102–106</span></span><span class="d">Host ports, and the read-only Docker socket that powers service discovery.</span></li>
+<li class="g">Dynamic configuration (labels on the services)</li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L220–225</span></span><span class="d">Gateway router and load balancer: <code>PathPrefix(`/`)</code>, P2C, health check every 5s.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L133–135</span></span><span class="d">Inventory router: only <code>/api/v1/tickets</code>, only on the internal <code>web</code> entrypoint.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L143–144</span></span><span class="d"><code>inventory-inflight</code>: at most 200 requests in progress, grouped by Host.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L151–152</span></span><span class="d"><code>inventory-retry</code>: 3 attempts, 50ms apart, on connection errors.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L154</span></span><span class="d">The middleware order on the router: ceiling first, then retry.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L155–161</span></span><span class="d">Inventory load balancer: port 8081, strategy (P2C by default), <code>/healthz</code> every 5s.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L162–166</span></span><span class="d">Docker’s own health check, separate from Traefik’s.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L194–201</span></span><span class="d"><code>inventory-slow</code>: the 200ms replica used in the load-balancing demo.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">scripts</span>/<wbr></span><b class="nw">lb-test.sh</b></span><span class="d">Runs the round-robin vs P2C comparison.</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 5 ============ -->
+<section id="ch5" class="chapter">
+<header>
+<small>Chapter 5</small>
+<h2>The API gateway</h2>
+<p class="oneline">The gateway is a thin Go program that runs a fixed sequence of checks on every request and forwards the survivors, so the services behind it never have to think about who is calling or how often.</p>
+</header>
+
+<h3>Why have a gateway at all?</h3>
+<p>In a system with many services (inventory today; payments, notifications and accounts tomorrow), every service would need its own copy of the login check and the rate limit. An <b>API gateway</b> puts those cross-cutting jobs in one place at the edge. Services behind it can trust that any request reaching them has already been authenticated and rate limited.</p>
+<div class="box idea"><b>In plain words</b><p>An office building has one reception desk that checks badges. Individual offices don't each check badges at their own door; they trust that anyone in the corridor was let in by reception.</p></div>
+
+<h3>Middleware: a pipeline of wrappers</h3>
+<p>In Go, a middleware is a function that takes a handler and returns a new handler that does something before or after calling the original. Stacking them makes an onion: the request goes in through each layer and the response comes back out through them in reverse.</p>
+
+<figure>
+<div class="plate" style="--mw:620px">
+<svg class="dg" viewBox="0 0 760 330" role="img" aria-label="Nested middleware layers in the gateway">
+<rect x="10" y="10" width="740" height="310" rx="16" fill="var(--card)" stroke="var(--line)"/>
+<text x="30" y="36" class="b">X-Gateway-Instance header</text>
+<rect x="30" y="48" width="700" height="262" rx="14" fill="var(--bg)" stroke="var(--line)"/>
+<text x="50" y="72" class="b">RequestID · Logger · Recoverer · Timeout 5s</text><text x="720" y="72" text-anchor="end" class="sm">chi built-ins, every route</text>
+<rect x="50" y="84" width="660" height="214" rx="12" class="acc" style="fill:var(--acc-soft)"/>
+<text x="70" y="108" class="b">metrics.Instrument("tickets")</text><text x="690" y="108" text-anchor="end" class="sm">counts everything below</text>
+<rect x="70" y="120" width="620" height="166" rx="12" class="hot"/>
+<text x="90" y="144" class="b">RateLimitMiddleware</text><text x="670" y="144" text-anchor="end" class="sm">429 here</text>
+<rect x="90" y="156" width="580" height="118" rx="12" class="okf"/>
+<text x="110" y="180" class="b">JWTAuth</text><text x="650" y="180" text-anchor="end" class="sm">401 here</text>
+<rect x="110" y="192" width="540" height="70" rx="10" class="box"/>
+<text x="380" y="222" text-anchor="middle" class="b">handler: set X-User-ID, proxy.ServeHTTP</text>
+<text x="380" y="244" text-anchor="middle" class="sm">to http://traefik:80</text>
+</svg>
+</div>
+<figcaption><b>Figure 5.1</b> The gateway's onion. <code>/healthz</code> is registered beside this group, not inside it, so it skips the metrics, rate-limit and JWT layers.</figcaption>
+</figure>
+
+<p>Here is how that group is built in <code>services/api-gateway/cmd/main.go</code>:</p>
+<pre><code>r.Group(<span class="k">func</span>(r chi.Router) {
+    <span class="c">// Metrics first, so they also count requests the limiter (429) or the</span>
+    <span class="c">// JWT check (401) reject: those are exactly what you want to see.</span>
+    r.Use(metrics.Instrument(<span class="s">"tickets"</span>))
+    r.Use(middleware.RateLimitMiddleware(limiter, trustProxy))
+    r.Use(middleware.JWTAuth(jwtSecret))
+
+    r.HandleFunc(<span class="s">"/api/v1/tickets/*"</span>, <span class="k">func</span>(w http.ResponseWriter, r *http.Request) {
+        <span class="k">if</span> userID, ok := r.Context().Value(middleware.UserIDKey).(<span class="k">string</span>); ok {
+            r.Header.Set(<span class="s">"X-User-ID"</span>, userID)
+        }
+        proxy.ServeHTTP(w, r)
+    })
+})</code></pre>
+<p>The order is a design decision, not an accident: metrics outermost so nothing escapes being counted, the cheap rate limit before the more expensive signature check, and the actual work last.</p>
+
+<h3>Authentication with JWT</h3>
+<p>A <b>JSON Web Token</b> is a small signed note that says "this is user <code>user-1</code>, valid until 11:00". It has three parts separated by dots:</p>
+
+<figure>
+<div class="plate" style="--mw:620px">
+<svg class="dg" viewBox="0 0 760 210" role="img" aria-label="Structure of a JWT: header, payload, signature">
+<rect class="acc" x="20" y="20" width="200" height="56" rx="8"/><text x="120" y="45" text-anchor="middle" class="mono b">eyJhbGciOi…</text><text x="120" y="64" text-anchor="middle" class="sm">header</text>
+<text x="236" y="56" class="b" style="font-size:24px">.</text>
+<rect class="okf" x="250" y="20" width="230" height="56" rx="8"/><text x="365" y="45" text-anchor="middle" class="mono b">eyJ1c2VyX2lk…</text><text x="365" y="64" text-anchor="middle" class="sm">payload</text>
+<text x="496" y="56" class="b" style="font-size:24px">.</text>
+<rect class="hot" x="510" y="20" width="230" height="56" rx="8"/><text x="625" y="45" text-anchor="middle" class="mono b">Xk3p9vQ…</text><text x="625" y="64" text-anchor="middle" class="sm">signature</text>
+<text x="120" y="108" text-anchor="middle" class="mono sm">{"alg":"HS256",</text><text x="120" y="126" text-anchor="middle" class="mono sm">"typ":"JWT"}</text>
+<text x="365" y="108" text-anchor="middle" class="mono sm">{"user_id":"user-1",</text><text x="365" y="126" text-anchor="middle" class="mono sm">"exp":1797675000}</text>
+<text x="625" y="108" text-anchor="middle" class="mono sm">HMAC-SHA256(</text><text x="625" y="126" text-anchor="middle" class="mono sm">header.payload, secret)</text>
+<text x="380" y="172" text-anchor="middle">Header and payload are only Base64, anyone can read them.</text>
+<text x="380" y="194" text-anchor="middle" class="b">Only someone with the secret can produce a matching signature.</text>
+</svg>
+</div>
+<figcaption><b>Figure 5.2</b> A JWT. <code>scripts/make-token.py</code> builds exactly this using only Python's standard library.</figcaption>
+</figure>
+
+<p>To check a token, the gateway recomputes the signature from the first two parts and the shared secret. If it matches, nobody tampered with the payload, so the gateway can trust <code>user_id</code> without asking a database. The code also makes sure the token says it uses HMAC, which blocks a classic attack where a forged token claims <code>"alg":"none"</code>:</p>
+<pre><code>token, err := jwt.ParseWithClaims(tokenString, claims, <span class="k">func</span>(token *jwt.Token) (any, error) {
+    <span class="k">if</span> _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+        <span class="k">return</span> nil, jwt.ErrSignatureInvalid   <span class="c">// refuse "none", RSA tricks, etc.</span>
+    }
+    <span class="k">return</span> secretBytes, nil
+})</code></pre>
+<p>The <code>golang-jwt</code> library also rejects tokens whose <code>exp</code> time has passed. On success the user ID is stored in the request's <b>context</b>, a per-request bag of values that travels with the request through the middlewares.</p>
+<div class="box sd"><b>System design link: stateless authentication</b><p>Session cookies need a shared session store that every server looks up on every request. JWTs carry their own proof, so any gateway copy can verify any token with only CPU work. This is what makes the gateway <b>stateless</b> and trivially scalable. The trade-off: you cannot easily revoke a token before it expires, because no server keeps a list of valid ones. Real systems use short expiry times, or a small deny-list, to compensate.</p></div>
+<div class="box warn"><b>Watch out: the secret is in plain text</b><p><code>JWT_SECRET: "super-secret-flash-sale-key"</code> sits in the compose file. Fine for a local demo; in production it belongs in a secrets manager and would be rotated. Also, with HS256 every service that verifies tokens holds the same secret, so any of them could also mint tokens. Larger systems use RS256 or EdDSA: a private key signs, and verifiers only get the public key.</p></div>
+
+<h3>Passing identity downstream</h3>
+<p>After the JWT check, the handler copies the user ID into an <code>X-User-ID</code> header. The inventory service reads that header and trusts it completely. That trust is only safe because inventory is unreachable from outside (Figure 4.1). If inventory were ever exposed, anyone could send <code>X-User-ID: someone-else</code>.</p>
+
+<h3>The reverse proxy inside the gateway</h3>
+<p>The gateway forwards requests with Go's built-in <code>httputil.NewSingleHostReverseProxy</code>, pointed at <code>http://traefik:80</code>. Two small changes make it production-grade.</p>
+<h4>1. Rewrite the Host header</h4>
+<pre><code>director := proxy.Director
+proxy.Director = <span class="k">func</span>(req *http.Request) {
+    director(req)
+    req.Host = target.Host   <span class="c">// "traefik:80", not the client's "localhost:8080"</span>
+}</code></pre>
+<p>Traefik's in-flight ceiling counts requests per Host header. If each request kept whatever Host the client sent, clients could get separate counters by changing it. Forcing one Host puts every request into one shared counter.</p>
+<h4>2. Keep connections open</h4>
+<pre><code>upstream := http.DefaultTransport.(*http.Transport).Clone()
+upstream.MaxIdleConns = 512
+upstream.MaxIdleConnsPerHost = 512      <span class="c">// default is only 2</span>
+upstream.IdleConnTimeout = 90 * time.Second
+proxy.Transport = upstream</code></pre>
+
+<figure>
+<div class="plate" style="--mw:620px">
+<svg class="dg" viewBox="0 0 760 250" role="img" aria-label="Without connection reuse every request opens and closes a TCP connection; with reuse connections stay open">
+<text x="190" y="28" text-anchor="middle" class="ttl">Default: 2 idle connections</text>
+<text x="570" y="28" text-anchor="middle" class="ttl">Tuned: 512 idle connections</text>
+<g transform="translate(20,50)">
+<rect class="box" width="80" height="150" rx="8"/><text x="40" y="80" text-anchor="middle" class="b">gw</text>
+<rect class="box" x="260" width="80" height="150" rx="8"/><text x="300" y="80" text-anchor="middle" class="b">traefik</text>
+<g class="lnh"><path d="M80 20 H258"/><path d="M80 40 H258"/><path d="M80 60 H258"/><path d="M80 80 H258"/><path d="M80 100 H258"/><path d="M80 120 H258"/></g>
+<g class="th"><circle cx="170" cy="20" r="4"/><circle cx="170" cy="40" r="4"/><circle cx="170" cy="60" r="4"/><circle cx="170" cy="80" r="4"/><circle cx="170" cy="100" r="4"/><circle cx="170" cy="120" r="4"/></g>
+<text x="170" y="175" text-anchor="middle" class="sm">new handshake every request,</text>
+<text x="170" y="193" text-anchor="middle" class="sm">old sockets stuck in TIME_WAIT</text>
+</g>
+<g transform="translate(400,50)">
+<rect class="box" width="80" height="150" rx="8"/><text x="40" y="80" text-anchor="middle" class="b">gw</text>
+<rect class="box" x="260" width="80" height="150" rx="8"/><text x="300" y="80" text-anchor="middle" class="b">traefik</text>
+<rect class="acc" x="80" y="30" width="180" height="18" rx="9"/><rect class="acc" x="80" y="66" width="180" height="18" rx="9"/><rect class="acc" x="80" y="102" width="180" height="18" rx="9"/>
+<text x="170" y="175" text-anchor="middle" class="sm">a few long-lived pipes,</text>
+<text x="170" y="193" text-anchor="middle" class="sm">reused by many requests</text>
+</g>
+</svg>
+</div>
+<figcaption><b>Figure 5.3</b> Connection pooling. Every closed TCP connection keeps its port busy in <code>TIME_WAIT</code> for a while. Open and close fast enough and you run out of ports.</figcaption>
+</figure>
+<p>The project learned this the hard way in its own load tester, which talks HTTP the same way. Without connection reuse it ran out of ephemeral ports after about 28,000 requests and managed only 2,059 req/s. With reuse: <b>8,454 req/s</b> and zero errors. The gateway's proxy is tuned for the same reason, since every request it forwards goes to a single host, Traefik.</p>
+<div class="box sd"><b>System design link: connection pooling</b><p>Opening a connection costs a TCP handshake (and, with TLS, much more). Every serious client, from database drivers to HTTP proxies, keeps a <b>pool</b> of open connections and reuses them. Pool size is a tuning knob: too small and you churn connections; too large and you hold idle resources on both sides.</p></div>
+
+<h3>The other built-in middlewares</h3>
+<ul>
+<li><b>RequestID</b> gives every request a unique ID so log lines from one request can be grouped.</li>
+<li><b>Logger</b> writes one line per request.</li>
+<li><b>Recoverer</b> catches a Go <code>panic</code> in a handler and turns it into a 500, instead of crashing the whole process.</li>
+<li><b>Timeout(5s)</b> cancels the request's context after 5 seconds, so a stuck downstream call cannot hold a goroutine forever.</li>
+</ul>
+<p>Finally, the gateway serves its Prometheus <code>/metrics</code> on a <b>separate port, 9091</b>. Traefik routes every path on the public door to port 8080, so anything on 8080 is public. Putting metrics on 9091 keeps them internal.</p>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">Setup</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L24–25</span></span><span class="d">Settings: the JWT secret and the inventory URL (which is Traefik, not a replica).</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L33</span></span><span class="d"><code>httputil.NewSingleHostReverseProxy</code>: the proxy itself.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L40–44</span></span><span class="d">Rewrites the <code>Host</code> header so Traefik’s in-flight ceiling sees one host.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L51–55</span></span><span class="d">The tuned connection pool: 512 idle connections instead of 2.</span></li>
+<li class="g">The middleware onion</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L62–67</span></span><span class="d">Tags every response with <code>X-Gateway-Instance</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L70–73</span></span><span class="d">Built-in middlewares: RequestID, Logger, Recoverer, 5s Timeout.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L92–95</span></span><span class="d"><code>/healthz</code>, registered outside the rate limiter on purpose.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L98–111</span></span><span class="d">The protected group: metrics → rate limit → JWT → proxy.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L115</span></span><span class="d"><code>/metrics</code> on its own port, 9091, out of public reach.</span></li>
+<li class="g">Authentication</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">jwt.go</b><span class="ln">L15–18</span></span><span class="d"><code>CustomClaims</code>: the <code>user_id</code> plus the standard claims.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">jwt.go</b><span class="ln">L21–58</span></span><span class="d"><code>JWTAuth</code>: reads the Bearer token, checks the HMAC signature and expiry, stores the user ID in the context.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">scripts</span>/<wbr></span><b class="nw">make-token.py</b></span><span class="d">Mints a test token with the same secret.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L235</span></span><span class="d">Where the secret is set (in plain text, see the warning above).</span></li>
+</ul></aside>
+</section>
+
+<!-- ============ CHAPTER 6 ============ -->
+<section id="ch6" class="chapter">
+<header>
+<small>Chapter 6</small>
+<h2>Rate limiting with a shared token bucket</h2>
+<p class="oneline">Each client IP gets a bucket of 20 tokens that refills at 10 per second; the bucket lives in Redis so all three gateways share it, and a tiny Lua script makes "refill and take" one atomic step.</p>
+</header>
+
+<h3>The token bucket</h3>
+<p>A <b>rate limiter</b> decides how often one client may make requests. The algorithm here is the <b>token bucket</b>, the most common one in practice:</p>
+
+<figure>
+<div class="plate" style="--mw:600px">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Token bucket: tokens drip in at 10 per second, bucket holds 20, each request takes one">
+<text x="200" y="34" text-anchor="middle" class="b">refill: 10 tokens per second</text>
+<g class="ta"><circle cx="200" cy="56" r="7"/><circle cx="200" cy="78" r="7" opacity=".6"/></g>
+<path d="M110 100 L130 260 H270 L290 100" fill="var(--acc-soft)" stroke="var(--acc)" stroke-width="2"/>
+<g class="ta">
+<circle cx="150" cy="242" r="9"/><circle cx="172" cy="242" r="9"/><circle cx="194" cy="242" r="9"/><circle cx="216" cy="242" r="9"/><circle cx="238" cy="242" r="9"/><circle cx="252" cy="222" r="9"/>
+<circle cx="150" cy="222" r="9"/><circle cx="172" cy="222" r="9"/><circle cx="194" cy="222" r="9"/><circle cx="216" cy="222" r="9"/><circle cx="238" cy="222" r="9" opacity=".5"/>
+</g>
+<line class="lnh dash" x1="105" y1="120" x2="295" y2="120"/>
+<text x="300" y="124" class="sm">capacity (burst) = 20</text>
+<path class="lna" d="M290 235 H420" marker-end="url(#aa)"/>
+<text x="430" y="226" class="b">request arrives</text>
+<text x="430" y="248" class="sm">token available: take one, allow</text>
+<text x="430" y="268" class="sm">bucket empty: 429, Retry-After</text>
+<text x="430" y="110" class="b">Two numbers set the policy</text>
+<text x="430" y="134" class="sm">burst: how many in a sudden rush</text>
+<text x="430" y="156" class="sm">rate: the steady long-run allowance</text>
+</svg>
+</div>
+<figcaption><b>Figure 6.1</b> A client can fire 20 requests instantly, then about 10 per second forever after. Defaults: <code>RATE_LIMIT_RPS=10</code>, <code>RATE_LIMIT_BURST=20</code>.</figcaption>
+</figure>
+
+<p>The bucket handles both kinds of real traffic. A person double-clicking, or an app loading a page with several calls, fits in the burst. A script hammering the API is held to the steady rate.</p>
+
+<h3>Lazy refill: no timer needed</h3>
+<p>You might picture a background job adding tokens to millions of buckets every 100ms. That would be wasteful. Instead, each bucket stores just two numbers: how many tokens it had, and when. On each request, the script computes how many tokens <i>would</i> have dripped in since then:</p>
+<pre><code>tokens = min(burst, tokens + (now − ts) × rate)</code></pre>
+<p>If a client was quiet for 3 seconds with 5 tokens left, they now have <code>min(20, 5 + 3 × 10) = 20</code>. Only buckets that are actually used cost any work.</p>
+
+<h3>Why the bucket must live in Redis</h3>
+<p>There are three gateway copies, and Traefik spreads one client's requests across all of them. If each kept its own bucket in memory, a client would get three buckets: three times the allowed rate. Moving the bucket to Redis gives one bucket per client no matter how many gateways there are.</p>
+<figure>
+<div class="plate" style="--mw:620px">
+<svg class="dg" viewBox="0 0 760 230" role="img" aria-label="Local buckets triple the limit; a shared Redis bucket enforces it once">
+<text x="180" y="26" text-anchor="middle" class="ttl th">Buckets in each gateway's memory</text>
+<text x="570" y="26" text-anchor="middle" class="ttl tok">One bucket in Redis</text>
+<g transform="translate(20,50)">
+<rect class="box" x="0" y="0" width="100" height="44" rx="8"/><text x="50" y="27" text-anchor="middle">gw 1 · 20</text>
+<rect class="box" x="110" y="0" width="100" height="44" rx="8"/><text x="160" y="27" text-anchor="middle">gw 2 · 20</text>
+<rect class="box" x="220" y="0" width="100" height="44" rx="8"/><text x="270" y="27" text-anchor="middle">gw 3 · 20</text>
+<text x="160" y="90" text-anchor="middle" class="b th">client gets 60 burst, 30/s</text>
+<text x="160" y="114" text-anchor="middle" class="sm">and it grows with every copy you add</text>
+</g>
+<g transform="translate(410,50)">
+<rect class="box" x="0" y="0" width="100" height="44" rx="8"/><text x="50" y="27" text-anchor="middle">gw 1</text>
+<rect class="box" x="110" y="0" width="100" height="44" rx="8"/><text x="160" y="27" text-anchor="middle">gw 2</text>
+<rect class="box" x="220" y="0" width="100" height="44" rx="8"/><text x="270" y="27" text-anchor="middle">gw 3</text>
+<path class="ln" d="M50 44 L150 112" marker-end="url(#ai)"/><path class="ln" d="M160 44 V110" marker-end="url(#ai)"/><path class="ln" d="M270 44 L170 112" marker-end="url(#ai)"/>
+<rect class="hot" x="90" y="114" width="140" height="40" rx="8"/><text x="160" y="139" text-anchor="middle" class="b">Redis · 20</text>
+<text x="160" y="178" text-anchor="middle" class="b tok">client gets 20 burst, 10/s</text>
+</g>
+</svg>
+</div>
+<figcaption><b>Figure 6.2</b> Shared state is what makes a distributed rate limit correct. The test script <code>ratelimit-test.sh</code> fires 60 requests at once: about 23 are allowed (20 burst plus a few refilled during the test), the rest get 429.</figcaption>
+</figure>
+
+<h3>Why it has to be a Lua script</h3>
+<p>Reading the bucket, computing, and writing it back is exactly the read-then-write race from Chapter 1. Two gateways could both read "1 token", both allow, and both write "0". Redis runs <b>Lua scripts atomically</b>: while one script runs, no other command touches the data. So the whole cycle is moved into Redis:</p>
+<pre><code><span class="c">-- token_bucket.lua (core)</span>
+<span class="k">local</span> t   = redis.call(<span class="s">"TIME"</span>)
+<span class="k">local</span> now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+<span class="k">local</span> state  = redis.call(<span class="s">"HMGET"</span>, key, <span class="s">"tokens"</span>, <span class="s">"ts"</span>)
+<span class="k">local</span> tokens = tonumber(state[1]) <span class="k">or</span> burst   <span class="c">-- new client: full bucket</span>
+<span class="k">local</span> ts     = tonumber(state[2]) <span class="k">or</span> now
+
+tokens = math.min(burst, tokens + math.max(0, now - ts) * rate)
+
+<span class="k">if</span> tokens &gt;= 1 <span class="k">then</span>
+  tokens = tokens - 1;  allowed = 1
+<span class="k">else</span>
+  retry_after = (1 - tokens) / rate        <span class="c">-- time until one whole token</span>
+<span class="k">end</span>
+
+redis.call(<span class="s">"HSET"</span>, key, <span class="s">"tokens"</span>, tokens, <span class="s">"ts"</span>, now)
+redis.call(<span class="s">"EXPIRE"</span>, key, math.ceil(burst / rate) + 1)
+<span class="k">return</span> { tostring(allowed), tostring(tokens), tostring(retry_after) }</code></pre>
+<p>Four details in this script are worth stopping on:</p>
+<ol>
+<li><b>Redis's clock, not the gateway's.</b> Different machines' clocks drift. If gateway 1 thinks it is 10:00:00.000 and gateway 2 thinks it is 10:00:00.300, refill maths breaks. Asking Redis for <code>TIME</code> gives everyone one clock.</li>
+<li><b>Self-cleaning keys.</b> After <code>ceil(20/10)+1 = 3</code> seconds of silence a bucket would be full anyway, so <code>EXPIRE</code> deletes it. Millions of one-time visitors don't leave millions of keys behind.</li>
+<li><b>Strings in the reply.</b> Redis converts Lua numbers to integers when returning them, so 4.7 tokens would come back as 4. Returning strings keeps the fractions.</li>
+<li><b>Sent once.</b> The script is embedded in the Go binary with <code>//go:embed</code>. <code>redis.Script.Run</code> sends only its SHA-1 hash (<code>EVALSHA</code>); the full text goes over the wire only the first time Redis hasn't seen it.</li>
+</ol>
+
+<h3>Who is the client? The X-Forwarded-For problem</h3>
+<p>The bucket key is <code>ratelimit:ip:&lt;client IP&gt;</code>. But from the gateway's point of view, every connection comes from Traefik. The real client's address is in the <code>X-Forwarded-For</code> header, which each proxy appends to:</p>
+<pre><code>X-Forwarded-For: 1.2.3.4, 203.0.113.7
+                 ^^^^^^^  ^^^^^^^^^^^
+                 sent by  appended by OUR Traefik:
+                 client,  the address it actually
+                 could be saw the connection from
+                 anything</code></pre>
+<p>A client can put anything in the header before sending it. If the gateway used the <i>leftmost</i> value, an attacker could send a new fake IP with every request and get a fresh bucket each time. The code takes the <b>rightmost</b> value, the one written by our own Traefik, and only when <code>TRUST_PROXY_HEADERS=true</code>. The test proves it: 40 requests with spoofed headers, and only the expected 20 got through.</p>
+<div class="box warn"><b>Watch out: per-IP limits have blind spots</b><p>Many real users can share one IP (an office, a mobile carrier's NAT), and they share one bucket. One attacker with many IPs gets many buckets. Production systems usually combine per-IP limits at the edge with per-user or per-API-key limits after authentication.</p></div>
+
+<h3>When Redis is slow or down: fail open</h3>
+<pre><code>ctx, cancel := context.WithTimeout(r.Context(), 50*time.Millisecond)
+decision, err := limiter.Allow(ctx, <span class="s">"ip:"</span>+ip)
+cancel()
+
+<span class="k">if</span> err != nil {
+    rateLimitDecisions.WithLabelValues(<span class="s">"error"</span>).Inc()
+    slog.Warn(<span class="s">"rate limiter unavailable, failing open"</span>, ...)
+    next.ServeHTTP(w, r)      <span class="c">// let the request through</span>
+    <span class="k">return</span>
+}</code></pre>
+<p>Every rate check gets at most 50ms. If Redis doesn't answer in time, the request is <b>allowed</b> and the event is counted as <code>result="error"</code>. For the 50ms limit to actually work, the Redis client is created with <code>ContextTimeoutEnabled: true</code>; without it, go-redis ignores the context deadline and uses its own multi-second socket timeouts.</p>
+<div class="box sd"><b>System design link: fail open vs fail closed</b><p>When a safety check's own dependency breaks, you must choose. <b>Fail closed</b> (deny everything) is right for security checks: a broken login system should not let everyone in. <b>Fail open</b> (allow everything) is right when the check is protective but not critical: an outage of the rate limiter shouldn't become an outage of the whole API. Here the per-replica concurrency limiter (Chapter 10) still protects the services if the rate limiter fails open.</p></div>
+
+<h3>Telling clients what happened</h3>
+<p>Every response carries <code>X-RateLimit-Limit: 20</code> and <code>X-RateLimit-Remaining</code>. A 429 also carries <code>Retry-After</code>, rounded <b>up</b> to whole seconds so clients never retry too early. Well-behaved clients use these to slow down before they are blocked.</p>
+<aside class="where" aria-label="Where it lives in the code">
+<h3><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 6 2 12l6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Where it lives in the code</h3>
+<ul>
+<li class="g">The algorithm</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">token_bucket.lua</b><span class="ln">L1–43</span></span><span class="d">The token bucket in Lua: read, refill by elapsed time, take one, write back, set expiry.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">rate_limiter.go</b><span class="ln">L23–24</span></span><span class="d"><code>//go:embed</code> puts the Lua file inside the Go binary.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">rate_limiter.go</b><span class="ln">L43–51</span></span><span class="d"><code>NewRedisRateLimiter</code>: rate, burst and the loaded script.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">rate_limiter.go</b><span class="ln">L54–72</span></span><span class="d"><code>Allow</code>: runs the script for one key, returns allowed, remaining and retry-after.</span></li>
+<li class="g">The HTTP side</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">rate_limiter.go</b><span class="ln">L91–127</span></span><span class="d"><code>RateLimitMiddleware</code>: 50ms budget, fail open on Redis errors, headers, 429.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">rate_limiter.go</b><span class="ln">L137–151</span></span><span class="d"><code>ClientIP</code>: picks the right address out of <code>X-Forwarded-For</code>.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">cmd</span>/<wbr></span><b class="nw">main.go</b><span class="ln">L77–85</span></span><span class="d">The Redis client (<code>ContextTimeoutEnabled</code>) and the limiter’s settings.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">build</span>/<wbr></span><b class="nw">docker-compose.yml</b><span class="ln">L239–242</span></span><span class="d"><code>RATE_LIMIT_RPS</code>, <code>RATE_LIMIT_BURST</code>, <code>TRUST_PROXY_HEADERS</code>.</span></li>
+<li class="g">Proof</li>
+<li><span class="f"><span class="dir"><span class="nw">services</span>/<wbr><span class="nw">api-gateway</span>/<wbr><span class="nw">internal</span>/<wbr><span class="nw">middleware</span>/<wbr></span><b class="nw">rate_limiter_test.go</b><span class="ln">L32, 59, 81, 114</span></span><span class="d">Burst then deny, refill over time, shared across replicas, client IP parsing.</span></li>
+<li><span class="f"><span class="dir"><span class="nw">scripts</span>/<wbr></span><b class="nw">ratelimit-test.sh</b></span><span class="d">Fires 40 requests at once and counts the 429s.</span></li>
+</ul></aside>
+</section>
